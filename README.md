@@ -96,6 +96,14 @@ SSHKit 对交互延迟和批量传输采用不同的调度方式。通道相互�
 
 **文件传输**：SFTP 和 Exec 均在受控服务上完成过 1.5 MiB 二进制文件往返及逐字节比对。这是正确性验证，尚无可比较的上传、下载吞吐量基准。部分 BusyBox 实现执行 `wc -c` 时会预读文件，可能推迟 Exec 下载的首次进度通知。上面的 600 MB 测试只针对 TermKit，不能用来推算 SSH 传输速度。
 
+## 已知问题
+
+### 部分 OpenWrt 设备的远端 Shell 无法用 Tab 补全中文路径
+
+在使用 BusyBox 1.36.1 `ash` 的 OpenWrt 设备上已复现：输入文件名的第一个汉字后按 `Tab`，Shell 不补全文件名；英文路径可以正常补全，输入完整中文路径后 `ls` 也能找到文件。
+
+SSH 终端中的 `Tab` 由远端 Shell 处理。未启用 Unicode 支持的 BusyBox 构建会在生成补全候选时过滤含非 ASCII 字节的文件名。可暂时输入或粘贴完整路径。TermKit 本地命令模式的路径补全通过 `onPathComplete` 查询候选，不依赖远端 Shell 的 `Tab` 补全。
+
 ## 从源码构建
 
 以下命令以 macOS、DevEco Studio SDK 26 和 Python 3 为例。将 `ohpm`、`hvigorw` 加入 `PATH`。如 SDK 不在默认位置，用 `OHOS_NDK_HOME` 指向 `openharmony/native`。首次构建需要联网获取依赖。
