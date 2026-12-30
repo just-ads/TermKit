@@ -4,6 +4,10 @@
 /.clang-tidy
 /material/
 /build-profile.json5
+/docs/*
+!/docs/api.md
+!/docs/termkit-api.md
+!/docs/sshkit-api.md
 /*/BuildProfile.ets
 *.p12
 *.p7b
