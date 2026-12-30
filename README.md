@@ -139,3 +139,9 @@ hvigorw --mode module -p module=sshkit@default -p product=default assembleHar --
 ```
 
 产物：`sshkit/build/default/outputs/default/sshkit.har`。宿主使用 SSH 时需要声明 `ohos.permission.INTERNET`。两个库的依赖配置、原生头文件和桥接方式见 [API 总览](docs/api.md)。
+
+## 开源协议
+
+Copyright 2026 just-ads
+
+本仓库的自有代码采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）。libghostty-vt、libssh2、OpenSSL 等第三方依赖遵循各自的许可协议。
