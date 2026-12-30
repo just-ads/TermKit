@@ -1,0 +1,6 @@
+{
+  "name": "sshkit",
+  "version": "1.0.0",
+  "main": "Index.ets",
+  "dependencies": { "libsshkit.so": "file:./src/main/cpp/types/libsshkit" }
+}
