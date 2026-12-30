@@ -1,0 +1,7 @@
+{
+  "module": {
+    "name": "termkit",
+    "type": "har",
+    "deviceTypes": ["phone", "tablet"]
+  }
+}
