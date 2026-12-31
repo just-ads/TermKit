@@ -17,6 +17,7 @@ export type PathCompleter = (command: string, current: () => boolean) => Promise
 
 @Observed
 export class LocalConsole {
+  localMode: boolean = false
   input: string = ''
   lines: string[] = []
   cursor: number = 0
@@ -34,6 +35,7 @@ export class LocalConsole {
   private entered: boolean = false
   private busy: boolean = false
   private completing: boolean = false
+  private completionEpoch: number = 0
   private edit: number = 0
   private request: number = 0
   private disposed: boolean = false
@@ -207,9 +209,12 @@ export class LocalConsole {
 
   invalidateCompletion(): void {
     this.edit++
+    this.completionEpoch++
+    this.completing = false
   }
 
   private async completeRemote(handler: PathCompleter): Promise<void> {
+    const epoch = this.completionEpoch
     const version = this.edit
     const current = (): boolean => !this.disposed && version === this.edit
     this.completing = true
@@ -224,7 +229,7 @@ export class LocalConsole {
     } catch {
       if (current()) this.lines = this.lines.concat(['远端路径补全失败，请重试。']).slice(-100)
     } finally {
-      this.completing = false
+      if (epoch === this.completionEpoch) this.completing = false
     }
   }
 

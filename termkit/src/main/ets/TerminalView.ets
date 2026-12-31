@@ -3,16 +3,264 @@ import { CommandLine } from './CommandLine';
 import { FileCommandHandler, LocalConsole, PathCompleter } from './LocalConsole';
 import { SelectionOverlay } from './SelectionOverlay';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { util } from '@kit.ArkTS';
+import { NativeSession, SessionFactory, TerminalSession } from './TerminalSession';
 
-interface ViewportControls {
+type ViewportListener = (following: boolean, extent: number, top: number, row: number, request: number) => void;
+
+interface ViewportControls extends SessionFactory {
   setViewportHeight(px: number): void;
   followLatest(): void;
   scrollTo(topPx: number): void;
-  observeViewport(listener?: (following: boolean, extentPx: number, topPx: number, rowPx: number, request: number) => void): void;
+  observeViewport(listener: ViewportListener): void;
   freezeSelection(request: number): void;
   selectAt(handle: number, x: number, y: number): number[] | undefined;
   selectedText(): string | undefined;
   encodePaste(text: string): string | undefined;
+  bindSession(session: NativeSession): void;
+  unbindSession(): void;
+}
+
+// Rendering can start at tab selection, before ArkUI has built the input layer.
+// Keep only the latest viewport notification until that layer takes ownership.
+class SurfaceBinding {
+  readonly session: TerminalSession;
+  readonly controls: ViewportControls;
+  readonly native: NativeSession;
+  private listener?: ViewportListener;
+  private pending?: (listener: ViewportListener) => void;
+
+  constructor(session: TerminalSession, controls: ViewportControls, heightPx: number, surface?: TerminalSurfaceController) {
+    this.session = session;
+    this.controls = controls;
+    this.native = session.attach(this, controls, surface);
+    let bound = false;
+    try {
+      controls.bindSession(this.native);
+      bound = true;
+      if (heightPx > 0) controls.setViewportHeight(heightPx);
+      controls.observeViewport((follow: boolean, extent: number, top: number, row: number, request: number) => {
+        if (this.listener) this.listener(follow, extent, top, row, request);
+        else this.pending = (listener: ViewportListener) => listener(follow, extent, top, row, request);
+      });
+    } catch (error) {
+      if (bound) this.close();
+      else session.detach(this);
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+  }
+
+  listen(listener: ViewportListener): void {
+    this.listener = listener;
+    this.pending?.(listener);
+    this.pending = undefined;
+  }
+
+  close(): void {
+    this.listener = undefined;
+    this.pending = undefined;
+    try {
+      this.controls.unbindSession();
+    } finally {
+      this.session.detach(this);
+    }
+  }
+}
+
+interface SurfaceClient {
+  bind: (context?: Object, prepared?: SurfaceBinding) => void;
+  unbind: () => void;
+  blur: () => void;
+}
+
+// Revoke input synchronously without waiting for the shared IME to detach or
+// stopping the previous window's drawing and viewport notifications.
+class InputFocus {
+  private static current?: InputFocus;
+  private readonly revoke: () => void;
+
+  constructor(revoke: () => void) {
+    this.revoke = revoke;
+  }
+
+  get active(): boolean { return InputFocus.current === this; }
+
+  take(): void {
+    if (this.active) return;
+    const previous = InputFocus.current;
+    InputFocus.current = this;
+    previous?.revoke();
+  }
+
+  release(): void {
+    if (!this.active) return;
+    InputFocus.current = undefined;
+    this.revoke();
+  }
+}
+
+// A keyed view can appear before its predecessor disappears. Transfer the
+// lease synchronously, never by the order of XComponent lifecycle callbacks.
+export class TerminalSurfaceController {
+  private client?: SurfaceClient;
+  private displayed?: TerminalSession;
+  private context?: Object;
+  private measure?: (height: number) => void;
+  private height: number = 0;
+  private heightPx: number = 0;
+  private prepared?: SurfaceBinding;
+  private measured: WeakMap<TerminalSession, number> = new WeakMap<TerminalSession, number>();
+  private readonly activeSession?: () => TerminalSession | undefined;
+  private readonly inputFocus: InputFocus = new InputFocus(() => this.client?.blur());
+
+  constructor(activeSession?: () => TerminalSession | undefined) {
+    this.activeSession = activeSession;
+  }
+
+  private accepts(session?: TerminalSession): boolean {
+    return !this.activeSession || this.activeSession() === session;
+  }
+
+  get hasFocus(): boolean { return this.inputFocus.active; }
+
+  focus(): void {
+    if (this.activeSession && !this.activeSession()) throw new Error('空窗口不能获取输入焦点');
+    this.inputFocus.take();
+  }
+
+  requestKeyboard(client: SurfaceClient): boolean {
+    if (this.client !== client || !this.accepts(this.displayed)) return false;
+    // A delayed host callback must not steal focus from another managed window.
+    if (!this.activeSession) this.focus();
+    return this.hasFocus;
+  }
+
+  private discard(): void {
+    this.prepared?.close();
+    this.prepared = undefined;
+  }
+
+  prepare(session?: TerminalSession): void {
+    if (!this.accepts(session)) throw new Error('只能准备当前窗口的活动会话');
+    if (!session) this.inputFocus.release();
+    this.discard();
+    // A managed switch revokes the old view immediately, even if the new tab
+    // has not been measured yet or ArkUI coalesces multiple updates.
+    if (this.activeSession && this.displayed !== session) {
+      this.client?.unbind();
+      if (!session) this.measure?.(0);
+    }
+    // Rapid A -> B -> A can be coalesced by ArkUI without a new mount.
+    if (session && session === this.displayed && !session.isDisposed && this.context) {
+      if (this.activeSession) this.measure?.(this.height);
+      this.client?.bind(this.context);
+      return;
+    }
+    if (!session || !this.context || !this.client || session.isDisposed || session.isAttached ||
+      this.measured.get(session) !== this.heightPx) return;
+    if (!this.activeSession) this.client.unbind();
+    try {
+      this.prepared = new SurfaceBinding(session, this.context as ViewportControls, this.heightPx, this);
+    } catch (error) {
+      // The normal mount path retries and reports any persistent failure to the host.
+      console.error(`Terminal preparation failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  mount(measure: (height: number) => void): void {
+    if (this.measure) throw new Error('同一控制器不能挂载多个终端画布');
+    this.measure = measure;
+    if (this.height > 0) measure(this.height);
+  }
+
+  load(context?: Object): void {
+    this.discard();
+    this.context = context;
+    if (this.height > 0 && this.accepts(this.displayed)) this.client?.bind(context);
+  }
+
+  unmount(): void {
+    this.inputFocus.release();
+    this.discard();
+    this.measure = undefined;
+    this.context = undefined;
+    this.client?.unbind();
+  }
+
+  acquire(client: SurfaceClient, session: TerminalSession): void {
+    if (!this.accepts(session)) return;
+    this.client?.unbind();
+    this.client = client;
+    this.displayed = session;
+    if (this.prepared && this.prepared.session === session) {
+      const prepared = this.prepared;
+      this.prepared = undefined;
+      client.bind(prepared.controls, prepared);
+    } else this.discard();
+    this.height = 0;
+  }
+
+  resize(client: SurfaceClient, session: TerminalSession, height: number, heightPx: number): void {
+    if (this.client !== client || this.prepared || !this.accepts(session)) return;
+    this.height = height;
+    this.heightPx = heightPx;
+    this.measured.set(session, heightPx);
+    this.measure?.(height);
+    if (this.context) client.bind(this.context);
+  }
+
+  release(client: SurfaceClient): void {
+    if (this.client !== client) return;
+    if (!this.activeSession) this.inputFocus.release();
+    // The outgoing view can disappear before its successor appears in the
+    // same ArkUI update. The prepared binding belongs to the successor.
+    const pending = this.prepared;
+    this.client = undefined;
+    this.displayed = undefined;
+    client.unbind();
+    if (pending) {
+      setTimeout(() => {
+        if (this.prepared !== pending || this.client) return;
+        this.discard();
+        this.height = 0;
+        this.measure?.(0);
+      }, 0);
+    } else {
+      this.height = 0;
+      this.measure?.(0);
+    }
+  }
+}
+
+function createSurfaceId(): string {
+  return `termkit_${util.generateRandomUUID(true).replace(/-/g, '')}`;
+}
+
+@Component
+export struct TerminalSurface {
+  @Require controller: TerminalSurfaceController;
+  @State private heightVp: number = 0;
+  @State private maxHeightVp: number = 0;
+  private surfaceId: string = createSurfaceId();
+
+  aboutToAppear(): void {
+    this.controller.mount((height: number) => {
+      this.heightVp = height;
+      this.maxHeightVp = Math.max(this.maxHeightVp, height);
+    });
+  }
+
+  aboutToDisappear(): void {
+    this.controller.unmount();
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      XComponent({ id: this.surfaceId, type: XComponentType.SURFACE, libraryname: 'termkit' })
+        .width('100%').height(this.maxHeightVp).position({ x: 0, y: 0 })
+        .onLoad((context?: Object) => this.controller.load(context))
+    }.width('100%').height(this.heightVp).clip(true).hitTestBehavior(HitTestMode.None)
+  }
 }
 
 @CustomDialog
@@ -46,7 +294,10 @@ struct PastePreview {
 
 @Component
 export struct TerminalView {
-  onReady?: (context: Object, showKeyboard: () => void) => void;
+  @Require session: TerminalSession;
+  surface?: TerminalSurfaceController;
+  onSessionError?: () => void;
+  onReady?: (session: Object, showKeyboard: () => void) => void;
   onInput?: (data: string) => void;
   onFileCommand?: FileCommandHandler;
   onPathComplete?: PathCompleter;
@@ -55,16 +306,33 @@ export struct TerminalView {
   @Prop @Watch('visibilityChanged') keyboardVisible: boolean = true;
   @State private manualSwitch: boolean = false;
   @State private ctrl: boolean = false;
-  @State private localMode: boolean = false;
   @State private local: LocalConsole = new LocalConsole();
+  private surfaceId: string = createSurfaceId();
   private ime?: TerminalInput;
   private readingPaste: boolean = false;
   private pendingPaste: string = '';
-  private pasteDialog: CustomDialogController = new CustomDialogController({
-    builder: PastePreview({ text: this.pendingPaste, finish: (confirmed: boolean) => this.finishPaste(confirmed) }),
-    customStyle: true,
-    cancel: () => { this.pendingPaste = ''; }
-  });
+  private pasteDialog?: CustomDialogController;
+  private inputEpoch: number = 0;
+  private readonly standaloneFocus: InputFocus = new InputFocus(() => this.revokeInput());
+
+  private active: boolean = false;
+  private mount: number = 0;
+  private client: SurfaceClient = {
+    bind: (context?: Object, prepared?: SurfaceBinding) => this.bindView(context, prepared),
+    unbind: () => this.unbindView(),
+    blur: () => this.revokeInput()
+  };
+
+  aboutToAppear(): void {
+    this.local = this.session.local;
+    this.active = true;
+    this.surface?.acquire(this.client, this.session);
+  }
+
+  private reportSessionError(message: string): void {
+    console.error(`Terminal session error: ${message}`);
+    this.onSessionError?.();
+  }
 
   private modeChanged(): void {
     this.manualSwitch = false;
@@ -79,9 +347,9 @@ export struct TerminalView {
     if (this.pendingPaste || this.readingPaste) return;
     this.clearSelection();
     this.ctrl = false;
-    if (!this.localMode) this.local.enter();
+    if (!this.local.localMode) this.local.enter();
     else this.local.invalidateCompletion();
-    this.localMode = !this.localMode;
+    this.local.localMode = !this.local.localMode;
   }
 
   private localInput(data: string): void {
@@ -92,10 +360,21 @@ export struct TerminalView {
     }
   }
 
+  private takeFocus(): void {
+    if (!this.active || !this.binding || this.session.isDisposed) return;
+    if (this.surface) this.surface.focus();
+    else this.standaloneFocus.take();
+  }
+
+  private acceptsInput(): boolean {
+    return this.active && !!this.binding && !this.session.isDisposed &&
+      (this.surface ? this.surface.hasFocus : this.standaloneFocus.active);
+  }
+
   private send(data: string): void {
-    if (this.pendingPaste) return;
+    if (!this.acceptsInput() || this.pendingPaste) return;
     this.clearSelection();
-    if (this.localMode) {
+    if (this.local.localMode) {
       this.localInput(data);
       return;
     }
@@ -107,17 +386,19 @@ export struct TerminalView {
         data = '\x1b[1;5' + data.charAt(2);
       }
     }
-    if (!this.following) this.controls?.followLatest();
+    if (!this.following) this.binding?.controls.followLatest();
     this.onInput?.(data);
   }
 
   private openKeyboard(): void {
+    if (!this.acceptsInput() || !this.onInput) return;
     this.clearSelection();
-    if (!this.onInput) return;
     if (!this.ime) {
+      const epoch = this.inputEpoch;
       this.ime = new TerminalInput((data: string) => {
+        if (epoch !== this.inputEpoch || !this.acceptsInput()) return;
         // An IME can commit a whole clipboard entry without using the selection menu.
-        if (!this.localMode && data.length > 1 && data.includes('\r')) this.preparePaste(data);
+        if (!this.local.localMode && data.length > 1 && data.includes('\r')) this.preparePaste(data);
         else this.send(data);
       });
     }
@@ -126,7 +407,7 @@ export struct TerminalView {
     });
   }
   @State private following: boolean = true;
-  private controls?: ViewportControls;
+  private binding?: SurfaceBinding;
   private scroller: Scroller = new Scroller();
   @State private viewportHeight: number = 0;
   @State private viewportWidth: number = 0;
@@ -153,13 +434,13 @@ export struct TerminalView {
     this.stopHandle();
     this.request = 0;
     this.bounds = [];
-    this.controls?.freezeSelection(0);
+    this.binding?.controls.freezeSelection(0);
   }
 
   private selectAt(handle: number, x: number, y: number): void {
     if (!this.request) return;
     const ui = this.getUIContext();
-    const next = this.controls?.selectAt(handle, Math.round(ui.vp2px(x)), Math.round(ui.vp2px(y)));
+    const next = this.binding?.controls.selectAt(handle, Math.round(ui.vp2px(x)), Math.round(ui.vp2px(y)));
     if (!next) {
       this.clearSelection();
     } else if (this.bounds[0] !== next[0] || this.bounds[1] !== next[1] || this.bounds[5] !== next[5]) {
@@ -180,7 +461,9 @@ export struct TerminalView {
     this.dragY = y;
     this.selectAt(handle, x, y);
     if (!this.handle || this.edgeTimer !== -1 || !this.extent) return;
+    const mount = this.mount;
     this.edgeTimer = setInterval(() => {
+      if (this.mount !== mount || !this.acceptsInput()) return;
       const direction = this.dragY < 32 ? -1 : (this.dragY > this.viewportHeight - 32 ? 1 : 0);
       if (!direction || !this.bounds.length) return;
       const ui = this.getUIContext();
@@ -191,7 +474,7 @@ export struct TerminalView {
       if (Math.round(ui.vp2px(next)) === currentPx) return;
       this.scrollTopVp = next;
       this.scroller.scrollTo({ xOffset: 0, yOffset: next, animation: false });
-      this.controls?.scrollTo(Math.round(ui.vp2px(next)));
+      this.binding?.controls.scrollTo(Math.round(ui.vp2px(next)));
     }, 16);
   }
 
@@ -224,7 +507,7 @@ export struct TerminalView {
   private async copySelection(): Promise<void> {
     const request = this.request;
     try {
-      const text = this.controls?.selectedText();
+      const text = this.binding?.controls.selectedText();
       if (!text) {
         this.copyNotice('选区内没有文字');
         return;
@@ -246,20 +529,20 @@ export struct TerminalView {
   private finishPaste(confirmed: boolean): void {
     const text = this.pendingPaste;
     this.pendingPaste = '';
-    if (this.localMode || !confirmed || !text || !this.controls || !this.onInput) return;
-    const encoded = this.controls.encodePaste(text);
+    if (!this.acceptsInput() || this.local.localMode || !confirmed || !text || !this.binding || !this.onInput) return;
+    const encoded = this.binding.controls.encodePaste(text);
     if (!encoded) {
       this.copyNotice('无法粘贴，请检查文本内容和长度');
       return;
     }
     this.ctrl = false;
     this.clearSelection();
-    this.controls.followLatest();
+    this.binding.controls.followLatest();
     this.onInput(encoded);
   }
 
   private preparePaste(text: string): void {
-    if (this.pendingPaste || !this.controls || !this.onInput) return;
+    if (this.pendingPaste || !this.binding || !this.onInput) return;
     if (text.length > 1024 * 1024) {
       this.copyNotice('文本过长，请分段粘贴');
       return;
@@ -273,25 +556,43 @@ export struct TerminalView {
       this.finishPaste(true);
       return;
     }
+    const epoch = this.inputEpoch;
     try {
-      this.pasteDialog.open();
+      const dialog: CustomDialogController = new CustomDialogController({
+        builder: PastePreview({ text: this.pendingPaste, finish: (confirmed: boolean) => {
+          if (epoch !== this.inputEpoch || this.pasteDialog !== dialog) return;
+          this.pasteDialog = undefined;
+          this.finishPaste(confirmed);
+        } }),
+        customStyle: true,
+        cancel: () => {
+          if (this.pasteDialog !== dialog) return;
+          this.pasteDialog = undefined;
+          this.pendingPaste = '';
+        }
+      });
+      this.pasteDialog = dialog;
+      dialog.open();
     } catch {
+      this.pasteDialog = undefined;
       this.pendingPaste = '';
       this.copyNotice('无法显示粘贴预览，未发送文本');
     }
   }
 
   private async paste(granted: boolean): Promise<void> {
+    if (!this.acceptsInput() || this.local.localMode) return;
     if (!granted) {
       this.copyNotice('未获剪贴板读取授权，请重试');
       return;
     }
     const request = this.request;
     if (!request || this.readingPaste || this.pendingPaste || !this.onInput) return;
+    const epoch = this.inputEpoch;
     this.readingPaste = true;
     try {
       const data = await pasteboard.getSystemPasteboard().getData();
-      if (request !== this.request) return;
+      if (epoch !== this.inputEpoch || request !== this.request || !this.acceptsInput()) return;
       const text = data.getPrimaryText();
       if (!text) {
         this.copyNotice('剪贴板中没有可粘贴的文本');
@@ -299,9 +600,9 @@ export struct TerminalView {
       }
       this.preparePaste(text);
     } catch {
-      if (request === this.request) this.copyNotice('粘贴失败，请重试');
+      if (epoch === this.inputEpoch && request === this.request && this.acceptsInput()) this.copyNotice('粘贴失败，请重试');
     } finally {
-      this.readingPaste = false;
+      if (epoch === this.inputEpoch) this.readingPaste = false;
     }
   }
 
@@ -322,55 +623,107 @@ export struct TerminalView {
   }
 
   aboutToDisappear(): void {
-    this.local.dispose();
-    if (this.pendingPaste) {
-      this.pendingPaste = '';
-      this.pasteDialog.close();
+    this.active = false;
+    if (this.surface) this.surface.release(this.client);
+    else this.unbindView();
+  }
+
+  private bindView(context?: Object, prepared?: SurfaceBinding): void {
+    if (!this.active) return;
+    if (!context) {
+      this.reportSessionError('XComponent context unavailable');
+      return;
     }
-    this.clearSelection();
+    const controls = context as ViewportControls;
+    if (this.binding?.controls === controls) return;
+    this.unbindView();
+    const mount = ++this.mount;
+    let binding: SurfaceBinding;
+    try {
+      binding = prepared ?? new SurfaceBinding(this.session, controls,
+        Math.round(this.getUIContext().vp2px(this.viewportHeight)), this.surface);
+      this.binding = binding;
+      this.observeView(binding, mount);
+    } catch (error) {
+      this.unbindView();
+      this.reportSessionError(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    this.onReady?.(binding.native, () => {
+      if (this.mount !== mount || this.session.isDisposed || !this.active) return;
+      if (this.surface) {
+        if (!this.surface.requestKeyboard(this.client)) return;
+      } else this.standaloneFocus.take();
+      this.openKeyboard();
+    });
+  }
+
+  private revokeInput(): void {
+    ++this.inputEpoch;
+    this.readingPaste = false;
+    this.ctrl = false;
+    this.stopHandle();
+    this.pendingPaste = '';
+    const dialog = this.pasteDialog;
+    this.pasteDialog = undefined;
     this.ime?.dispose().catch((error: Error) => {
       console.error(`Terminal input detach failed: ${error.message}`);
     });
     this.ime = undefined;
-    this.controls?.observeViewport();
-    this.controls = undefined;
+    if (dialog) {
+      try {
+        dialog.close();
+      } catch {
+        console.warn('Terminal paste preview already unavailable');
+      }
+    }
+  }
+
+  private unbindView(): void {
+    const binding = this.binding;
+    if (!binding) return;
+    ++this.mount;
+    if (this.standaloneFocus.active) this.standaloneFocus.release();
+    else this.revokeInput();
+    this.clearSelection();
+    this.binding = undefined;
+    try {
+      binding.close();
+    } catch (error) {
+      this.reportSessionError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private observeView(binding: SurfaceBinding, mount: number): void {
+    binding.listen((following: boolean, extentPx: number, topPx: number, rowPx: number, request: number) => {
+      if (this.mount !== mount || this.binding !== binding || this.session.isDisposed) return;
+      if (request) {
+        this.selectionFrame(request, topPx, extentPx);
+        return;
+      }
+      if (!rowPx) this.clearSelection();
+      this.rowHeightPx = rowPx;
+      this.following = following;
+      const extent = this.getUIContext().px2vp(extentPx);
+      const resized = this.extent !== extent;
+      this.extent = extent;
+      if (!this.touching && !this.scrolling) {
+        this.scrollTopVp = this.getUIContext().px2vp(topPx);
+        if (!resized) this.syncPosition();
+      }
+    });
   }
 
   @Builder
   private terminal() {
     Stack({ alignContent: Alignment.BottomEnd }) {
-      XComponent({
-        id: 'termkit',
-        type: XComponentType.SURFACE,
-        libraryname: 'termkit'
-      })
-        .width('100%')
-        .height(this.surfaceHeight > 0 ? this.surfaceHeight : '100%')
-        .position({ x: 0, y: 0 })
-        .onLoad((context?: Object) => {
-          if (!context) return;
-          this.controls = context as ViewportControls;
-          if (this.viewportHeight > 0) {
-            this.controls.setViewportHeight(Math.round(this.getUIContext().vp2px(this.viewportHeight)));
-          }
-          this.controls.observeViewport((following: boolean, extentPx: number, topPx: number, rowPx: number, request: number) => {
-            if (request) {
-              this.selectionFrame(request, topPx, extentPx);
-              return;
-            }
-            if (!rowPx) this.clearSelection();
-            this.rowHeightPx = rowPx;
-            this.following = following;
-            const extent = this.getUIContext().px2vp(extentPx);
-            const resized = this.extent !== extent;
-            this.extent = extent;
-            if (!this.touching && !this.scrolling) {
-              this.scrollTopVp = this.getUIContext().px2vp(topPx);
-              if (!resized) this.syncPosition();
-            }
-          });
-          this.onReady?.(context, () => this.openKeyboard());
-        })
+      if (!this.surface) {
+        XComponent({ id: this.surfaceId, type: XComponentType.SURFACE, libraryname: 'termkit' })
+          .width('100%')
+          .height(this.surfaceHeight > 0 ? this.surfaceHeight : '100%')
+          .position({ x: 0, y: 0 })
+          .onLoad((context?: Object) => this.bindView(context))
+      }
       // Only the transparent spacer scrolls. The terminal surface stays viewport-sized.
       Scroll(this.scroller) {
         Column() {}
@@ -386,8 +739,10 @@ export struct TerminalView {
         this.viewportHeight = Number(size.height);
         // Clip the existing surface while the IME is open. Only the PTY/grid shrinks.
         if (this.viewportHeight > 0) {
-          this.surfaceHeight = Math.max(this.surfaceHeight, this.viewportHeight);
-          this.controls?.setViewportHeight(Math.round(this.getUIContext().vp2px(this.viewportHeight)));
+          const px = Math.round(this.getUIContext().vp2px(this.viewportHeight));
+          if (this.surface) this.surface.resize(this.client, this.session, this.viewportHeight, px);
+          else this.surfaceHeight = Math.max(this.surfaceHeight, this.viewportHeight);
+          this.binding?.controls.setViewportHeight(px);
         }
       })
       .scrollBar(BarState.Off)
@@ -400,13 +755,13 @@ export struct TerminalView {
         this.openKeyboard();
       })
       .parallelGesture(LongPressGesture({ duration: 480 }).onAction((event: GestureEvent) => {
-        if (!this.controls || this.scrolling || this.interruptingScroll || !this.touching || !event.fingerList.length) return;
+        if (!this.binding || this.scrolling || this.interruptingScroll || !this.touching || !event.fingerList.length) return;
         this.held = true;
         this.clearSelection();
         this.pressX = event.fingerList[0].localX;
         this.pressY = event.fingerList[0].localY;
         this.request = ++this.sequence;
-        this.controls.freezeSelection(this.request);
+        this.binding.controls.freezeSelection(this.request);
       }))
       .edgeEffect(EdgeEffect.None)
       .onTouch((event: TouchEvent) => {
@@ -429,7 +784,7 @@ export struct TerminalView {
       .onDidScroll((_x: number, _y: number, state: ScrollState) => {
         if (state !== ScrollState.Scroll && state !== ScrollState.Fling) return;
         this.scrollTopVp = Math.max(0, this.scroller.currentOffset().yOffset);
-        this.controls?.scrollTo(Math.round(this.getUIContext().vp2px(this.scrollTopVp)));
+        this.binding?.controls.scrollTo(Math.round(this.getUIContext().vp2px(this.scrollTopVp)));
       })
       if (this.bounds.length > 0) {
         SelectionOverlay({
@@ -439,7 +794,7 @@ export struct TerminalView {
           onMove: (handle: number, x: number, y: number) => this.moveHandle(handle, x, y),
           onRelease: () => { this.stopHandle(); this.snapToRow(); },
           onCopy: () => { this.copySelection(); },
-          onPaste: this.onInput && !this.localMode ? (granted: boolean) => { this.paste(granted); } : undefined
+          onPaste: this.onInput && !this.local.localMode ? (granted: boolean) => { this.paste(granted); } : undefined
         })
       } else if (!this.following) {
         Button('最新')
@@ -448,7 +803,7 @@ export struct TerminalView {
           .onClick(() => {
             this.clearSelection();
             this.scroller.scrollTo({ xOffset: 0, yOffset: this.extent, animation: false });
-            this.controls?.followLatest();
+            this.binding?.controls.followLatest();
           })
       }
     }
@@ -507,12 +862,13 @@ export struct TerminalView {
       .fontColor(sequence === 'mode' || (sequence === 'ctrl' && this.ctrl) ? '#101923' : '#F1F5F9')
       .focusable(false)
       .accessibilityText(sequence === 'mode' ? `当前 ${label}，切换快捷键布局` :
-        sequence === 'console' ? (this.localMode ? '返回 SSH 输入' : '进入 TermKit 本地命令模式') : label)
+        sequence === 'console' ? (this.local.localMode ? '返回 SSH 输入' : '进入 TermKit 本地命令模式') : label)
       .onClick(() => {
+        if (!this.acceptsInput()) return;
         if (sequence === 'console') {
           this.switchConsole();
         } else if (sequence === 'command') {
-          if (!this.localMode) return;
+          if (!this.local.localMode) return;
           const execute = this.local.input.length === 0 && label === 'help';
           this.local.key(label);
           if (execute) this.localInput('\r');
@@ -547,19 +903,21 @@ export struct TerminalView {
   build() {
     Column() {
       this.terminal()
-      if (this.localMode) {
+      if (this.local.localMode) {
         this.consoleArea()
       }
       if (this.showShortcuts && this.onInput) {
         Row({ space: 3 }) {
-          if (this.localMode) {
+          if (this.local.localMode) {
             this.shortcut('SSH', 'console')
             if (this.local.transferTitle) {
               Button(this.local.cancelStatus || '取消', { type: ButtonType.Normal })
                 .layoutWeight(2).height(42).borderRadius(7).padding(0).fontSize(14)
                 .backgroundColor('#253447').fontColor('#F1F5F9').focusable(false)
                 .enabled(!this.local.cancelStatus).accessibilityText('取消文件传输')
-                .onClick(() => this.local.cancelTransfer())
+                .onClick(() => {
+                  if (this.acceptsInput() && this.local.localMode) this.local.cancelTransfer();
+                })
             } else {
               this.shortcut('push', 'command')
               this.shortcut('pull', 'command')
@@ -593,5 +951,8 @@ export struct TerminalView {
     }
     .width('100%')
     .height('100%')
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) this.takeFocus();
+    })
   }
 }
