@@ -1,5 +1,11 @@
 {
-  "name": "sshkit",
+  "name": "@just-ads/sshkit",
+  "description": "面向 HarmonyOS NEXT 的原生 SSH 客户端库，支持交互式 PTY、SFTP 文件传输和多连接。",
+  "author": "just-ads",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/just-ads/TermKit.git",
+  "homepage": "https://github.com/just-ads/TermKit/tree/main/sshkit",
+  "keywords": ["HarmonyOS", "SSH", "SFTP", "PTY"],
   "version": "1.0.0",
   "main": "Index.ets",
   "dependencies": { "libsshkit.so": "file:./src/main/cpp/types/libsshkit" }

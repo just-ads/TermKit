@@ -1,5 +1,11 @@
 {
-  "name": "termkit",
+  "name": "@just-ads/termkit",
+  "description": "面向 HarmonyOS NEXT 的原生终端组件，支持 VT 字节流解析、交互输入、滚动和文本选择。",
+  "author": "just-ads",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/just-ads/TermKit.git",
+  "homepage": "https://github.com/just-ads/TermKit/tree/main/termkit",
+  "keywords": ["HarmonyOS", "terminal", "VT", "ArkUI"],
   "version": "1.0.0",
   "main": "Index.ets",
   "dependencies": {}

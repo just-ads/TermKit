@@ -1,4 +1,8 @@
 {
   "modelVersion": "6.0.0",
-  "dependencies": {}
+  "dependencies": {},
+  "overrides": {
+    "@just-ads/termkit": "file:./termkit",
+    "@just-ads/sshkit": "file:./sshkit"
+  }
 }
