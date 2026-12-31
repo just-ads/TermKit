@@ -2,10 +2,10 @@
 
 [API 总览](api.md)
 
-从 `sshkit` 导入。**每条并行连接使用一个独立实例**，各实例共享 libssh2 初始化，但连接和工作线程相互独立。按需选择：
+从 `@just-ads/sshkit` 导入。**每条并行连接使用一个独立实例**，各实例共享 libssh2 初始化，但连接和工作线程相互独立。按需选择：
 
 - 需要主机指纹确认流程和前后台管理：使用 `SshConnection`，按需指定登录记录。
-- 宿主自行管理凭据、信任记录和生命周期：调用 `createClient(): SshClient` 创建底层客户端。
+- 宿主自行管理凭据、信任记录和生命周期：调用 `createClient()` 创建客户端，最终调用 `client.dispose()` 释放。仅断开连接用 `client.disconnect()`，之后仍可 `connect()`。
 
 不再导出全局会话操作函数。高层使用 `session.write(data)`、`session.port()` 和 `session.files`，最终销毁时调用 `session.dispose()`。宿主需声明 `ohos.permission.INTERNET`。不要记录密码、私钥、口令或终端输入。
 
@@ -59,7 +59,7 @@ new SshConnection(context, onClosed, onWarning, backgroundSeconds, profileId)
 ## 底层会话与终端 I/O
 
 ```ts
-import { createClient, SshClient } from 'sshkit'
+import { createClient, SshClient } from '@just-ads/sshkit'
 
 const client: SshClient = createClient()
 ```
@@ -95,7 +95,7 @@ connect(host: string, port: number, user: string, secret: string,
 高层使用 `session.files`；底层使用同一客户端的 `client.startFile` 和 `client.cancelFile`。文件操作复用 SSH 会话，不另行登录。**每条连接同时只允许一个文件任务**，并发提交不会排队；不同连接可并行执行文件任务。
 
 ```ts
-import { SshConnection, FileEntry, FileProgress, FileResult, FileTask } from 'sshkit'
+import { SshConnection, FileEntry, FileProgress, FileResult, FileTask } from '@just-ads/sshkit'
 
 async function listRoot(connection: SshConnection): Promise<FileEntry[]> {
   const result: FileResult = await connection.files.list('/').result

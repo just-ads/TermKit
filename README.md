@@ -12,21 +12,36 @@
   <a href="docs/screenshots/terminal.jpg"><img src="docs/screenshots/terminal.jpg" width="300" alt="真机界面：上方为多标签 SSH 终端，下方为 TermKit 本地命令行、上传下载结果和快捷栏"></a>
 </p>
 
-## 选择需要的库
+## 安装
+
+三个库尚未发布到 OHPM 公共仓库。请[从源码构建](#从源码构建)并[配置本地 HAR](docs/api.md#构建和依赖)。
+
+发布后，在应用模块目录按需安装：
+
+```sh
+# 直接使用 SSH 终端组件（自动引入两个底层库）
+ohpm install @just-ads/ssh-terminal
+
+# 或仅安装所需的底层库
+ohpm install @just-ads/termkit
+ohpm install @just-ads/sshkit
+```
+
+## 选用模块
 
 **TermKit** 把字节流解析成可交互的终端画面，**SSHKit** 在一条 SSH 连接上提供交互式终端通道和文件传输。两者分别打包为 HAR，互不依赖。
 
 | 需求 | 使用的库 | 接口文档 |
 | --- | --- | --- |
-| 显示自有字节流，支持滚动、输入、选择和复制 | `termkit` | [TerminalView 与原生数据源](docs/termkit-api.md) |
-| 建立 SSH 连接、操作 PTY、列目录或传输文件 | `sshkit` | [连接、认证与文件 API](docs/sshkit-api.md) |
-| 在应用中嵌入交互式 SSH 终端 | 两个 HAR，通过原生端口连接 | [接入指南与桥接示例](docs/api.md) |
+| 显示自有字节流，支持滚动、输入、选择和复制 | `@just-ads/termkit` | [TerminalView 与原生数据源](docs/termkit-api.md) |
+| 建立 SSH 连接、操作 PTY、列目录或传输文件 | `@just-ads/sshkit` | [连接、认证与文件 API](docs/sshkit-api.md) |
+| 在应用中嵌入交互式 SSH 终端 | `@just-ads/ssh-terminal` | [单终端](sshterminal/README.md#单会话页面)、[多个独立终端](sshterminal/README.md#同页多个独立终端)、[多标签双窗](sshterminal/README.md#多标签与双窗分屏)、[组件 API](docs/api.md#ssh-终端组件-api) |
 
-当前支持 HarmonyOS API 12 及以上、`arm64-v8a`。多条 SSH 连接可以并行运行，每个窗口独立切换标签。切换标签不重连，也不中止文件传输。各标签独立保存登录信息，启动只自动连接上次选中的标签，其余按需连接。示例应用的[长按分屏入口存在已知问题](#示例应用长按标签可能无法打开分屏菜单)。
+支持 HarmonyOS API 12 及以上、`arm64-v8a`。多个 SSH 会话可并行运行，切换标签不中断连接或文件传输。示例应用按标签保存登录信息，启动时只自动连接上次选中的标签。点击 `⋯` 可分屏、移动标签或合并窗口。
 
-## 特色功能：在终端里上传和下载文件
+## 终端文件传输
 
-从快捷栏切换到 **TermKit 本地命令行**，就能在当前 SSH 会话中传文件。`push` 和 `pull` 在本机解析，不会发给远端 Shell，服务器也不需要安装这两个命令。传输期间可以切回 SSH 继续操作。
+点击快捷栏的 **TermKit**，在本地命令行输入 `push` 或 `pull`。命令在本机解析，服务器无需安装工具。传输期间可切回 SSH。
 
 | `push` 上传到服务器 | `pull` 下载到手机 |
 | :---: | :---: |
@@ -34,11 +49,11 @@
 
 **真机实测**：将 12 MiB 的 `termkit-demo.bin` 上传到远端 `/tmp/`，再下载回手机。两次传输都在同一个 SSH 会话中完成。
 
-**上传**：输入 `push` 并回车，选择本地文件。命令行会自动填入当前会话的临时文件引用，只需补上远端目录并回车，例如 `push tk://a8f31234/项目备份.zip /tmp/`。
+**上传**：输入 `push` 并回车，选择本地文件。在自动填入的临时文件引用后补上远端目录并回车，例如 `push tk://a8f31234/项目备份.zip /tmp/`。
 
 **下载**：输入 `pull /tmp/项目备份.zip` 并回车，在系统文件选择器中指定本机保存位置。
 
-上传和下载都支持按 `Tab` 补全远端路径。传输时可查看进度和速度，文件大小已知时还会显示预计剩余时间。需要中止时，点击快捷栏的「取消」即可。
+按 `Tab` 补全远端路径。传输时显示进度和速度，文件大小已知时显示预计剩余时间。点击「取消」中止传输。
 
 ## TermKit：终端架构
 
@@ -136,7 +151,7 @@ SSHKit 对交互延迟和批量传输采用不同的调度方式。同一实例�
 
 ### 示例应用长按标签可能无法打开分屏菜单
 
-在 API 26 真机上，长按标签可能被识别为单击，只切换标签，不显示分屏、移动或合并菜单。普通点击切换已修复。通过测试入口验证了双窗独立切换和合并，宿主也可直接调用 [TerminalViewController](docs/termkit-api.md#terminalviewcontroller) 管理会话。
+在 API 26 真机上，长按标签可能被识别为单击。请选中目标标签，点击标签栏的 `⋯` 展开窗口操作。已在真机上通过此入口验证分屏、跨窗移动和合并。
 
 ### 部分 OpenWrt 设备的远端 Shell 无法用 Tab 补全中文路径
 
@@ -148,7 +163,7 @@ SSH 终端中的 `Tab` 由远端 Shell 处理。未启用 Unicode 支持的 Busy
 
 以下命令以 macOS、DevEco Studio SDK 26 和 Python 3 为例。将 `ohpm`、`hvigorw` 加入 `PATH`。如 SDK 不在默认位置，用 `OHOS_NDK_HOME` 指向 `openharmony/native`。首次构建需要联网获取依赖。
 
-首次检出时，若根目录没有 `build-profile.json5`，将 `build-profile.example.json5` 复制为 `build-profile.json5`，然后在仓库根目录执行 `ohpm install`。两个库可分别构建。
+首次检出时，若根目录没有 `build-profile.json5`，将 `build-profile.example.json5` 复制为 `build-profile.json5`。已有工程请对照模板补上 `sshterminal` 模块，保留原签名配置。然后在仓库根目录执行 `ohpm install`。两个底层库可分别构建。
 
 ### 构建 TermKit
 
@@ -169,6 +184,16 @@ hvigorw --mode module -p module=sshkit@default -p product=default assembleHar --
 ```
 
 产物：`sshkit/build/default/outputs/default/sshkit.har`。宿主使用 SSH 时需要声明 `ohos.permission.INTERNET`。两个库的依赖配置、原生头文件和桥接方式见 [API 总览](docs/api.md)。
+
+### 构建 SSH 终端组件
+
+先准备两个底层库，再执行：
+
+```sh
+hvigorw --mode module -p module=sshterminal@default -p product=default assembleHar --no-daemon
+```
+
+产物：`sshterminal/build/default/outputs/default/sshterminal.har`。示例应用只直接依赖组合库，使用 `SshWorkspace` 管理标签和分屏。其他业务也可从组合库导入 SSHKit 和 TermKit 接口，创建独立实例。
 
 ## 开源协议
 

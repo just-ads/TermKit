@@ -5,7 +5,7 @@
 公开入口为 [termkit/Index.ets](../termkit/Index.ets)。`TerminalView` 是 ArkUI 自定义组件，负责显示终端、处理用户输入和本地命令。它不创建网络连接，不自动执行命令，也不提供用于逐包写入远端输出的 ArkTS 属性。
 
 ```ts
-import { TerminalSession, TerminalView, FileCommandHandler, PathCompleter, LocalCommandResult, TransferReporter } from 'termkit'
+import { TerminalSession, TerminalView, FileCommandHandler, PathCompleter, LocalCommandResult, TransferReporter } from '@just-ads/termkit'
 ```
 
 ## TerminalSession
@@ -21,7 +21,7 @@ import { TerminalSession, TerminalView, FileCommandHandler, PathCompleter, Local
 每个窗口创建一个 `TerminalViewController`。它维护有序会话列表和一个活动会话，提供该窗口专用的 `surface`。宿主绘制标签栏，管理 SSH 连接和会话的最终释放。
 
 ```ts
-import { TerminalSession, TerminalViewController } from 'termkit'
+import { TerminalSession, TerminalViewController } from '@just-ads/termkit'
 
 const windowA = new TerminalViewController()
 const first = new TerminalSession()
@@ -77,7 +77,7 @@ windowA.moveSession(first, windowB) // 移动已有会话，不再创建或绑�
 
 ### 多标签共用画布
 
-宿主创建一个 `TerminalSurfaceController`，在 `Stack({ alignContent: Alignment.TopStart })` 底层放置固定的 `TerminalSurface({ controller: this.surface })`。上层只显示选中标签的 `TerminalView`，传入 `surface: this.surface` 和该标签自己的 `session`。两个组件的终端区域须左上对齐、同宽，覆盖画布的容器背景须透明。示例见 [Index.ets](../entry/src/main/ets/pages/Index.ets) 和 [ConnectionPane.ets](../entry/src/main/ets/pages/ConnectionPane.ets)。
+宿主创建一个 `TerminalSurfaceController`，在 `Stack({ alignContent: Alignment.TopStart })` 底层放置固定的 `TerminalSurface({ controller: this.surface })`。上层只显示选中标签的 `TerminalView`，传入 `surface: this.surface` 和该标签自己的 `session`。两个组件的终端区域须左上对齐、同宽，覆盖画布的容器背景须透明。示例见 [SshWorkspace.ets](../sshterminal/src/main/ets/SshWorkspace.ets) 和 [ConnectionPane.ets](../sshterminal/src/main/ets/ConnectionPane.ets)。
 
 按标签标识替换上层视图，不替换画布或控制器。同一次界面更新中，旧视图先销毁或后销毁均不会释放新会话的预绑定。物理窗口不变时复用绘制线程和 GPU 上下文，每帧单独申请并提交窗口缓冲区。选区、手势、输入和视口通知仍按视图区分。一个 `TerminalSurfaceController` 只对应一块画布，不跨窗口共用。
 
@@ -145,4 +145,4 @@ type PathCompleter = (command: string, current: () => boolean) => Promise<LocalC
 | `reply(data, size)` | 在 `sink.write` 内同步调用。把 VT 生成的协议应答发回数据源，不能回灌给 `sink.write`。异步发送前复制字节。 |
 | `stop()` | 仅在会话释放时调用一次，即使未执行过 `start`。解除绑定并排空所有写入后再释放源上下文。返回后不得再访问 sink 或其上下文。 |
 
-数据源回调首参为 `source.context`（表中省略）。不要直接操作 ArkUI，也不要等待 UI 线程同步执行回调。普通用户按键仍由 `onInput` 交给宿主处理。现成的对接实现见 [Session.cpp](../entry/src/main/cpp/Session.cpp)。
+数据源回调首参为 `source.context`（表中省略）。不要直接操作 ArkUI，也不要等待 UI 线程同步执行回调。普通用户按键仍由 `onInput` 交给宿主处理。现成的对接实现见 [Session.cpp](../sshterminal/src/main/cpp/Session.cpp)。
