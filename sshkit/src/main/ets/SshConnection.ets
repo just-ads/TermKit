@@ -3,8 +3,8 @@ import { preferences } from '@kit.ArkData';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { systemDateTime } from '@kit.BasicServicesKit';
-import { connect, confirm, disconnect, probe } from 'libsshkit.so';
-import { SavedLogin, loadLogin, saveLogin, forgetLogin, rejectSavedKey } from './SavedLogin';
+import { createClient, SshClient } from 'libsshkit.so';
+import { LoginProfile, SavedLogin, loadLogin, saveLogin, forgetLogin, rejectSavedKey } from './SavedLogin';
 import { readPrivateKey } from './PrivateKey';
 import { SshFiles } from './SshFiles';
 
@@ -15,14 +15,20 @@ function hostKey(host: string, targetPort: number): string {
   return new util.Base64Helper().encodeToStringSync(md.digestSync().data);
 }
 
+// Preferences exposes putSync to other instances before flush has succeeded.
+const pendingHosts = new Set<string>();
+
 @Observed
 export class SshConnection {
   private context: () => common.UIAbilityContext;
   private onClosed: () => void;
   private onWarning: (message: string) => void;
+  private readonly client: () => SshClient;
+  private readonly profile?: LoginProfile;
+  readonly files: SshFiles;
 
   constructor(context: () => common.UIAbilityContext,
-    onClosed: () => void, onWarning: (message: string) => void, backgroundSeconds: number = 600) {
+    onClosed: () => void, onWarning: (message: string) => void, backgroundSeconds: number = 600, profileId?: string) {
     if (!Number.isInteger(backgroundSeconds) || backgroundSeconds < -1 || backgroundSeconds > 2147483) {
       throw new RangeError('后台保留时间必须为 -1 或 0 至 2147483 的整数秒');
     }
@@ -30,10 +36,29 @@ export class SshConnection {
     this.context = context;
     this.onClosed = onClosed;
     this.onWarning = onWarning;
+    if (profileId !== undefined) this.profile = new LoginProfile(profileId);
+    try {
+      // Keep the N-API receiver out of the @Observed proxy.
+      const client = createClient();
+      this.client = () => client;
+      this.files = new SshFiles(client, () => !this.disposed && !this.stopping && this.phase === 'ready');
+    } catch (error) {
+      this.profile?.dispose();
+      throw error as Error;
+    }
+  }
+
+  write(data: string): boolean {
+    return !this.disposed && !this.stopping && this.phase === 'ready' && this.client().write(data);
+  }
+
+  port(): Object {
+    if (this.disposed) throw new Error('SSH 连接已释放');
+    return this.client().port();
   }
 
   submit(): void {
-    if (this.busy) return;
+    if (this.disposed || this.busy) return;
     if (this.canUseSaved) this.restore(false);
     else this.start();
   }
@@ -48,7 +73,7 @@ export class SshConnection {
   }
 
   selectAuth(useKey: boolean): void {
-    if (this.busy || this.phase !== 'idle' || useKey === this.useKey) return;
+    if (this.disposed || this.busy || this.phase !== 'idle' || useKey === this.useKey) return;
     this.edited = true;
     this.useKey = useKey;
     this.keyRejected = useKey && this.savedKeyRejected;
@@ -57,22 +82,24 @@ export class SshConnection {
   }
 
   async importPrivateKey(uri: string): Promise<void> {
-    if (this.busy || !this.useKey || this.phase !== 'idle') return;
+    if (this.disposed || this.busy || !this.useKey || this.phase !== 'idle') return;
+    const id = this.generation;
     this.busy = true;
     this.edited = true;
     this.clearInputs();
     try {
       const key = await readPrivateKey(uri);
-      if (!this.disposed) {
+      if (!this.disposed && id === this.generation) {
         this.privateKey = key;
         this.keyRejected = false;
         this.message = '';
       }
     } catch {
+      if (this.disposed || id !== this.generation) return;
       this.importFailed = true;
       this.message = '无法读取私钥，请选择不超过 8 KiB 的 OpenSSH 或 PEM 私钥文件，不能使用公钥';
     } finally {
-      this.busy = false;
+      if (!this.disposed) this.busy = false;
     }
   }
 
@@ -84,11 +111,19 @@ export class SshConnection {
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.clearExpiry();
     this.visible = false;
     this.disposed = true;
+    this.busy = false;
+    this.saving = false;
     this.clearInputs();
-    this.stop('');
+    this.profile?.dispose();
+    try {
+      this.stop('');
+    } finally {
+      this.client().dispose();
+    }
   }
 
   host: string = '';
@@ -103,8 +138,8 @@ export class SshConnection {
   private privateKey: string = '';
   private importFailed: boolean = false;
   private disposed: boolean = false;
+  private stopping: boolean = false;
   phase: string = 'idle';
-  readonly files: SshFiles = new SshFiles(() => this.phase === 'ready');
   message: string = '';
   fingerprint: string = '';
   saving: boolean = false;
@@ -114,6 +149,7 @@ export class SshConnection {
   private hostId: string = '';
   private known: string = '';
   private visible: boolean = false;
+  private selected: boolean = true;
   busy: boolean = false;
   hasLogin: boolean = false;
   private paused: boolean = false;
@@ -137,7 +173,7 @@ export class SshConnection {
   }
 
   private expireAfter(id: number): void {
-    if (this.visible || id !== this.generation || this.deadline < 0) return;
+    if (this.disposed || this.visible || id !== this.generation || this.deadline < 0) return;
     const remaining = this.deadline - this.now();
     if (remaining <= 0) {
       this.stop('后台保留时间已到');
@@ -146,18 +182,28 @@ export class SshConnection {
     this.expiry = setTimeout(() => this.expireAfter(id), remaining);
   }
 
+  setSelected(selected: boolean): void {
+    if (this.disposed || this.selected === selected) return;
+    this.selected = selected;
+    if (selected && this.visible && this.phase === 'idle') this.restore(true);
+  }
+
+  private canAutoRestore(): boolean {
+    return this.visible && this.selected && !this.paused && !this.edited && !this.blocked;
+  }
+
   foreground(): void {
-    if (this.visible) return;
+    if (this.disposed || this.visible) return;
     this.visible = true;
     const expired = this.deadline >= 0 && this.now() >= this.deadline;
     this.clearExpiry();
     if (expired) this.stop('后台保留时间已到');
     if (this.phase === 'ready') {
       this.probeUntil = this.now() + 30000;
-      probe();
+      this.client().probe();
       return;
     }
-    if (!this.paused && !this.edited) this.restore(true);
+    this.restore(true);
   }
 
   background(): void {
@@ -170,13 +216,16 @@ export class SshConnection {
     }
   }
   private async restore(automatic: boolean): Promise<void> {
-    if (this.phase !== 'idle' || this.busy || this.saving || this.blocked) return;
+    if (this.disposed || !this.profile || this.phase !== 'idle' || this.busy || this.saving || this.blocked) return;
+    if (automatic && !this.canAutoRestore()) return;
+    const id = this.generation;
     this.busy = true;
     try {
-      const login = await loadLogin();
+      const login = await this.profile.run(loadLogin);
+      if (this.disposed || id !== this.generation) return;
       this.hasLogin = login !== undefined;
       this.hasSavedKey = login?.privateKey !== undefined;
-      if (!login || !this.visible || (automatic && (this.paused || this.edited))) return;
+      if (!login || !this.visible || (automatic && !this.canAutoRestore())) return;
       if (!automatic && (this.host !== login.host || this.portText !== String(login.port) || this.user !== login.user ||
         this.useKey !== this.hasSavedKey)) {
         this.message = this.useKey ? '连接信息已修改，请重新选择私钥' : '连接信息已修改，请输入密码';
@@ -193,48 +242,54 @@ export class SshConnection {
         this.message = '上次私钥认证失败，自动连接已暂停';
         return;
       }
-      this.start(login);
+      this.start(login, automatic);
     } catch {
+      if (this.disposed || id !== this.generation) return;
       this.hasLogin = true;
       this.message = '无法读取已保存的连接，请解锁设备后重试或忘记连接';
     } finally {
-      this.busy = false;
+      if (!this.disposed) this.busy = false;
     }
   }
 
   private async remember(login: SavedLogin): Promise<void> {
+    if (this.disposed || !this.profile) return;
     this.busy = true;
     try {
-      await saveLogin(login);
+      await this.profile.run((alias: string) => saveLogin(alias, login));
+      if (this.disposed) return;
       this.hasLogin = true;
       this.hasSavedKey = login.privateKey !== undefined;
       this.savedKeyRejected = false;
       this.keyRejected = false;
     } catch {
+      if (this.disposed) return;
       this.paused = true;
       this.onWarning('保存失败，原有连接可能仍保留');
     } finally {
-      this.busy = false;
+      if (!this.disposed) this.busy = false;
     }
   }
 
   private async pauseSavedKey(): Promise<void> {
+    if (this.disposed || !this.profile) return;
     this.busy = true;
     try {
-      await rejectSavedKey();
+      await this.profile.run(rejectSavedKey);
     } catch {
-      this.onWarning('无法保存暂停状态，重启后可能再次尝试连接');
+      if (!this.disposed) this.onWarning('无法保存暂停状态，重启后可能再次尝试连接');
     } finally {
-      this.busy = false;
+      if (!this.disposed) this.busy = false;
     }
   }
 
-  async forget(): Promise<void> {
-    if (this.busy || this.phase !== 'idle') return;
+  async forget(): Promise<boolean> {
+    if (this.disposed || !this.profile || this.busy || this.phase !== 'idle') return false;
     this.busy = true;
     this.paused = true;
     try {
-      await forgetLogin();
+      await this.profile.run(forgetLogin);
+      if (this.disposed) return true;
       this.hasLogin = false;
       this.hasSavedKey = false;
       this.savedKeyRejected = false;
@@ -245,15 +300,17 @@ export class SshConnection {
       this.user = '';
       this.clearInputs();
       this.message = '已忘记连接，保留主机指纹';
+      return true;
     } catch {
-      this.message = '未能删除已保存的连接，请重试';
+      if (!this.disposed) this.message = '未能删除已保存的连接，请重试';
+      return false;
     } finally {
-      this.busy = false;
+      if (!this.disposed) this.busy = false;
     }
   }
 
-  private start(saved?: SavedLogin): void {
-    if (this.phase !== 'idle' || this.saving || this.blocked) return;
+  private async start(saved?: SavedLogin, automatic: boolean = false): Promise<void> {
+    if (this.disposed || this.phase !== 'idle' || this.saving || this.blocked) return;
     const key = saved ? saved.privateKey : this.privateKey;
     const replacePhrase = this.useKey && (this.passphrase.length > 0 || this.keyRejected);
     const secret = saved && !replacePhrase ? saved.password : (this.useKey ? this.passphrase : this.password);
@@ -274,15 +331,30 @@ export class SshConnection {
     this.phase = 'connecting';
     this.message = '';
     const id = ++this.generation;
+    const user = this.user.trim();
+    const useKey = this.useKey;
     this.password = '';
     this.passphrase = '';
     try {
-      this.hostId = hostKey(host, targetPort);
-      const store = preferences.getPreferencesSync(this.context(),
-        { name: 'ssh_known_hosts' });
+      const hostId = hostKey(host, targetPort);
+      // Open the preferences file asynchronously. Read the cached pin and check
+      // pending writes in one turn, after validating the connection attempt.
+      const store = await preferences.getPreferences(this.context(), { name: 'ssh_known_hosts' });
+      if (this.disposed || id !== this.generation) return;
+      if (automatic && !this.canAutoRestore()) {
+        // No native connection exists yet. Leave the next selection free to restore.
+        this.clearExpiry();
+        this.phase = 'idle';
+        return;
+      }
+      if (pendingHosts.has(hostId)) {
+        this.stop('主机指纹尚未保存，请稍后重试');
+        return;
+      }
+      this.hostId = hostId;
       this.store = store;
-      const known = store.getSync(this.hostId, '');
-      if (typeof known !== 'string' || (!known && store.hasSync(this.hostId))) {
+      const known = store.getSync(hostId, '');
+      if (typeof known !== 'string' || (!known && store.hasSync(hostId))) {
         this.stop('已保存的主机指纹无效，连接已阻止');
         return;
       }
@@ -291,26 +363,26 @@ export class SshConnection {
         return;
       }
       this.known = known;
-      this.tryingSavedKey = this.useKey && !!saved && !replacePhrase;
-      if (!saved || replacePhrase) {
-        this.pending = { host, port: targetPort, user: this.user.trim(), password: secret, fingerprint: '' };
-        if (this.useKey) this.pending.privateKey = key;
+      this.tryingSavedKey = useKey && !!saved && !replacePhrase;
+      if (this.profile && (!saved || replacePhrase)) {
+        this.pending = { host, port: targetPort, user, password: secret, fingerprint: '' };
+        if (useKey) this.pending.privateKey = key;
       }
     } catch {
-      this.stop('无法读取主机指纹，连接已阻止');
+      if (!this.disposed && id === this.generation) this.stop('无法读取主机指纹，连接已阻止');
       return;
     }
     try {
       const notify = (state: string, detail: string): void => this.notify(id, state, detail);
-      if (this.useKey) connect(host, targetPort, this.user.trim(), secret, this.known, notify, key);
-      else connect(host, targetPort, this.user.trim(), secret, this.known, notify);
+      if (useKey) this.client().connect(host, targetPort, user, secret, this.known, notify, key);
+      else this.client().connect(host, targetPort, user, secret, this.known, notify);
     } catch {
       this.stop('无法启动 SSH 连接');
     }
   }
 
   private notify(id: number, state: string, detail: string): void {
-    if (id !== this.generation) return;
+    if (this.disposed || id !== this.generation) return;
     if (state === 'changed' || (state === 'verify' && this.known)) {
       this.stop(`主机指纹已变更，已阻止连接。请联系管理员核对。\n原指纹：${this.known}\n新指纹：${detail}`);
     } else if (state === 'verify' && this.phase === 'connecting' && detail.trim()) {
@@ -336,7 +408,7 @@ export class SshConnection {
       this.stop(detail);
     } else if (state === 'error' || state === 'closed') {
       // A normal shell EOF (e.g. `exit`) is not a failed transport probe.
-      const retry = state === 'error' && this.phase === 'ready' && this.visible && !this.paused &&
+      const retry = state === 'error' && this.phase === 'ready' && this.canAutoRestore() &&
         this.now() <= this.probeUntil;
       this.stop(state === 'error' ? (detail || 'SSH 连接失败') : 'SSH 连接已关闭');
       if (retry) this.restore(true);
@@ -347,31 +419,52 @@ export class SshConnection {
 
   async trust(id: number): Promise<void> {
     const store = this.store;
-    if (id !== this.generation || this.phase !== 'verify' || this.saving || !store) return;
+    if (this.disposed || id !== this.generation || this.phase !== 'verify' || this.saving || !store) return;
+    const key = this.hostId;
+    const fingerprint = this.fingerprint;
+    if (pendingHosts.has(key)) {
+      this.stop('主机指纹尚未保存，请稍后重试');
+      return;
+    }
     this.saving = true;
     this.phase = 'connecting';
-    const key = this.hostId;
+    let writing = false;
+    let rollbackFailed = false;
+    pendingHosts.add(key);
     try {
-      store.putSync(key, this.fingerprint);
-      await store.flush();
-    } catch {
-      try {
-        store.deleteSync(key);
-      } catch {
-        this.blocked = true;
-        this.message = '清除未保存的指纹失败，请重启应用';
-        this.stop(this.message);
-        return;
+      // A different session may have accepted this host while our prompt was open.
+      if (store.hasSync(key)) {
+        if (store.getSync(key, '') !== fingerprint) {
+          this.stop('主机指纹与已保存的记录不匹配，连接已阻止');
+          return;
+        }
+      } else {
+        writing = true;
+        store.putSync(key, fingerprint);
+        await store.flush();
       }
-      this.stop('保存主机指纹失败，已阻止连接');
+    } catch {
+      if (writing) {
+        try {
+          store.deleteSync(key);
+        } catch {
+          // Do not let any other client authenticate against an unflushed key.
+          rollbackFailed = true;
+        }
+      }
+      if (!this.disposed && id === this.generation) {
+        if (rollbackFailed) this.blocked = true;
+        this.stop(rollbackFailed ? '清除未保存的指纹失败，请重启应用' : '保存主机指纹失败，已阻止连接');
+      }
       return;
     } finally {
-      this.saving = false;
+      if (!rollbackFailed) pendingHosts.delete(key);
+      if (!this.disposed) this.saving = false;
     }
-    if (id !== this.generation) return;
-    this.known = this.fingerprint;
+    if (this.disposed || id !== this.generation) return;
+    this.known = fingerprint;
     try {
-      confirm();
+      this.client().confirm();
     } catch {
       this.stop('确认主机指纹失败');
     }
@@ -380,7 +473,17 @@ export class SshConnection {
   stop(reason: string): void {
     this.clearExpiry();
     this.probeUntil = -1;
-    if (this.phase === 'idle') return;
+    if (this.stopping) return;
+    if (this.phase === 'idle') {
+      // Asset Store restore and key import run before a native attempt exists.
+      if (this.busy && !reason) {
+        ++this.generation;
+        this.paused = true;
+        this.clearInputs();
+      }
+      return;
+    }
+    this.stopping = true;
     if (!reason) this.paused = true;
     this.pending = undefined;
     this.tryingSavedKey = false;
@@ -388,15 +491,20 @@ export class SshConnection {
     ++this.generation;
     this.message = reason;
     this.fingerprint = '';
-    this.onClosed();
-    // Cancel the transport before ArkUI removes the surface. Do not mutate page state during teardown.
+    this.files.invalidate();
     try {
-      disconnect();
-    } catch {
-      this.blocked = true;
-      this.message = 'SSH 断开失败，请重启应用';
+      this.onClosed();
+    } finally {
+      // dispose() owns permanent teardown, including when called by onClosed.
+      try {
+        if (!this.disposed) this.client().disconnect();
+      } catch {
+        this.blocked = true;
+        this.message = 'SSH 断开失败，请重启应用';
+      }
+      this.phase = 'idle';
+      this.stopping = false;
     }
-    this.phase = 'idle';
   }
 
 }

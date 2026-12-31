@@ -1,4 +1,4 @@
-import { startFile, cancelFile, FileEvent, FileProgress, FileResult } from 'libsshkit.so';
+import { SshClient, FileEvent, FileProgress, FileResult } from 'libsshkit.so';
 export { FileEntry, FileProgress, FileResult } from 'libsshkit.so';
 
 export type FileMode = 'sftp' | 'allowExec' | 'exec';
@@ -31,10 +31,18 @@ export interface FileTask {
 
 /** One operation per session. The caller owns the local fd and must grant the required access. */
 export class SshFiles {
+  private readonly client: () => SshClient;
   private readonly isReady: () => boolean;
+  private generation: number = 0;
 
-  constructor(isReady: () => boolean) {
+  constructor(client: SshClient, isReady: () => boolean) {
+    this.client = () => client;
     this.isReady = isReady;
+  }
+
+  /** Suppress late progress, but wait for native I/O to stop before settling. */
+  invalidate(): void {
+    ++this.generation;
   }
 
   list(path: string, options?: FileOptions): FileTask {
@@ -53,28 +61,33 @@ export class SshFiles {
   private start(op: string, path: string, fd: number, options?: FileOptions, overwrite: boolean = false): FileTask {
     let id: number = -1;
     let finished: boolean = false;
+    const client = this.client();
+    const generation = this.generation;
     const onProgress = options?.onProgress;
     const result = new Promise<FileResult>((resolve, reject) => {
       if (!this.isReady()) {
         reject(new FileError('NOT_READY'));
         return;
       }
-      id = startFile(op, path, fd, options?.mode ?? 'sftp', overwrite, (event: FileEvent) => {
+      id = client.startFile(op, path, fd, options?.mode ?? 'sftp', overwrite, (event: FileEvent) => {
         if (finished) {
           return;
         }
         if (event.kind === 'progress') {
-          onProgress?.(event);
+          if (generation === this.generation) onProgress?.(event);
           return;
         }
         finished = true;
-        if (event.code !== '') {
+        if (generation !== this.generation) {
+          reject(new FileError('DISCONNECTED'));
+        } else if (event.code !== '') {
           reject(new FileError(event.code));
         } else {
           resolve(event);
         }
       });
     });
-    return { result: result, cancel: (): boolean => !finished && id >= 0 && cancelFile(id) };
+    return { result: result, cancel: (): boolean =>
+      !finished && generation === this.generation && id >= 0 && client.cancelFile(id) };
   }
 }

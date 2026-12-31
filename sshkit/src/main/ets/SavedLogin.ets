@@ -19,6 +19,48 @@ const ROOT = 'termkit.saved-login';
 const PART_SIZE = 1024;
 const MAX_PARTS = 12;
 
+// A live owner prevents a second connection from replacing a key during auth.
+// On handoff, drain any outstanding AssetStore operation before reusing its banks.
+const owners = new Set<string>();
+const pending = new Map<string, Promise<void>>();
+
+export class LoginProfile {
+  private readonly alias: string;
+  private released: boolean = false;
+
+  constructor(id: string) {
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(id)) {
+      throw new RangeError('登录标识须为 1 至 32 位字母、数字、下划线或连字符');
+    }
+    this.alias = id === 'default' ? ROOT : `${ROOT}.profile.${id}`;
+    if (owners.has(this.alias)) throw new Error('登录标识已被其他 SSH 连接占用');
+    owners.add(this.alias);
+  }
+
+  dispose(): void {
+    if (this.released) return;
+    this.released = true;
+    owners.delete(this.alias);
+  }
+
+  async run<T>(operation: (alias: string) => Promise<T>): Promise<T> {
+    const alias = this.alias;
+    const previous = pending.get(alias) ?? Promise.resolve<void>(undefined);
+    const task = previous.then((): Promise<T> => {
+      if (this.released) throw new Error('登录标识已释放');
+      return operation(alias);
+    });
+    // Only the ordering barrier ignores failure; the caller gets the actual error.
+    const barrier = task.then((): void => {}, (): void => {});
+    pending.set(alias, barrier);
+    try {
+      return await task;
+    } finally {
+      if (pending.get(alias) === barrier) pending.delete(alias);
+    }
+  }
+}
+
 interface KeyIndex {
   bank: number;
   parts: number;
@@ -97,8 +139,8 @@ async function removeAsset(alias: string): Promise<void> {
 
 // The original password record is inline. Key records use a small root pointing
 // to a complete bank of 1 KiB assets, so replacement never mixes two logins.
-async function readRoot(): Promise<SavedLogin | KeyIndex | undefined> {
-  const bytes = await readAsset(ROOT);
+async function readRoot(alias: string): Promise<SavedLogin | KeyIndex | undefined> {
+  const bytes = await readAsset(alias);
   if (!bytes) return undefined;
   const root = JSON.parse(decode(bytes)) as SavedLogin | KeyIndex;
   const value = root as KeyIndex;
@@ -115,12 +157,12 @@ async function readRoot(): Promise<SavedLogin | KeyIndex | undefined> {
   return value;
 }
 
-async function clearBank(bank: number): Promise<void> {
-  for (let i = 0; i < MAX_PARTS; i++) await removeAsset(`${ROOT}.${bank}.${i}`);
+async function clearBank(alias: string, bank: number): Promise<void> {
+  for (let i = 0; i < MAX_PARTS; i++) await removeAsset(`${alias}.${bank}.${i}`);
 }
 
-export async function loadLogin(): Promise<SavedLogin | undefined> {
-  const root = await readRoot();
+export async function loadLogin(alias: string): Promise<SavedLogin | undefined> {
+  const root = await readRoot(alias);
   if (!root) return undefined;
   const index = root as KeyIndex;
   if (index.bank === undefined) return root as SavedLogin;
@@ -128,7 +170,7 @@ export async function loadLogin(): Promise<SavedLogin | undefined> {
   let length = 0;
   try {
     for (let i = 0; i < index.parts; i++) {
-      const part = await readAsset(`${ROOT}.${index.bank}.${i}`);
+      const part = await readAsset(`${alias}.${index.bank}.${i}`);
       if (!part || (i + 1 < index.parts && part.length !== PART_SIZE)) throw new Error('私钥记录不完整');
       bytes.set(part, length);
       length += part.length;
@@ -144,42 +186,42 @@ export async function loadLogin(): Promise<SavedLogin | undefined> {
   }
 }
 
-export async function rejectSavedKey(): Promise<void> {
-  const index = await readRoot() as KeyIndex;
+export async function rejectSavedKey(alias: string): Promise<void> {
+  const index = await readRoot(alias) as KeyIndex;
   if (!index || index.bank === undefined) throw new Error('缺少私钥索引');
   index.rejected = true;
-  await writeAsset(ROOT, util.TextEncoder.create().encodeInto(JSON.stringify(index)));
+  await writeAsset(alias, util.TextEncoder.create().encodeInto(JSON.stringify(index)));
 }
 
-export async function saveLogin(login: SavedLogin): Promise<void> {
+export async function saveLogin(alias: string, login: SavedLogin): Promise<void> {
   validate(login);
-  const previous = await readRoot() as KeyIndex | undefined;
+  const previous = await readRoot(alias) as KeyIndex | undefined;
   const bytes = util.TextEncoder.create().encodeInto(JSON.stringify(login));
   if (login.privateKey === undefined) {
-    await writeAsset(ROOT, bytes);
+    await writeAsset(alias, bytes);
   } else {
     const bank = previous?.bank === 0 ? 1 : 0;
     const parts = Math.ceil(bytes.length / PART_SIZE);
     try {
       if (parts > MAX_PARTS) throw new Error('登录记录过大');
-      await clearBank(bank);
+      await clearBank(alias, bank);
       for (let i = 0; i < parts; i++) {
-        await writeAsset(`${ROOT}.${bank}.${i}`, bytes.slice(i * PART_SIZE, (i + 1) * PART_SIZE));
+        await writeAsset(`${alias}.${bank}.${i}`, bytes.slice(i * PART_SIZE, (i + 1) * PART_SIZE));
       }
       const index: KeyIndex = { bank, parts, rejected: false };
-      await writeAsset(ROOT, util.TextEncoder.create().encodeInto(JSON.stringify(index)));
+      await writeAsset(alias, util.TextEncoder.create().encodeInto(JSON.stringify(index)));
     } catch {
-      await clearBank(bank);
+      await clearBank(alias, bank);
       throw new Error('未能保存私钥记录');
     } finally {
       bytes.fill(0);
     }
   }
-  if (previous && previous.bank !== undefined) await clearBank(previous.bank);
+  if (previous && previous.bank !== undefined) await clearBank(alias, previous.bank);
 }
 
-export async function forgetLogin(): Promise<void> {
-  await removeAsset(ROOT);
-  await clearBank(0);
-  await clearBank(1);
+export async function forgetLogin(alias: string): Promise<void> {
+  await removeAsset(alias);
+  await clearBank(alias, 0);
+  await clearBank(alias, 1);
 }
