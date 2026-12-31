@@ -1,6 +1,5 @@
 #include "FileBridge.h"
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 namespace sshfiles {
@@ -59,7 +58,7 @@ struct Callback {
 
     void Send(FileJob &job, bool final, std::string code)
     {
-        if (!final && pending->exchange(true)) return;
+        if (!fn || (!final && pending->exchange(true))) return;
         auto event = std::make_unique<Event>();
         event->backend = job.backend;
         event->code = std::move(code);
@@ -67,7 +66,9 @@ struct Callback {
         event->total = job.size;
         if (!final) event->pending = pending;
         else if (event->code.empty()) event->entries.swap(job.entries);
-        if (napi_call_threadsafe_function(fn, event.get(), napi_tsfn_nonblocking) == napi_ok) event.release();
+        auto status = napi_call_threadsafe_function(fn, event.get(), napi_tsfn_nonblocking);
+        if (status == napi_ok) event.release();
+        else if (status == napi_closing) fn = nullptr;
     }
 };
 
@@ -98,22 +99,11 @@ bool ValidPath(std::string &path, Operation op)
     return true;
 }
 
-const char *LocalFile(FileJob &job, int fd)
+const char *DuplicateLocalFile(FileJob &job, int fd)
 {
     if (job.op == Operation::List) return fd == -1 ? nullptr : "INVALID_ARGUMENT";
     job.fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    struct stat st{};
-    if (job.fd < 0 || fstat(job.fd, &st) || !S_ISREG(st.st_mode)) return "LOCAL_IO";
-    const int flags = fcntl(job.fd, F_GETFL);
-    if (flags < 0) return "LOCAL_IO";
-    if (job.op == Operation::Download) {
-        if ((flags & O_ACCMODE) == O_RDONLY || (flags & O_APPEND)) return "LOCAL_IO";
-        if (st.st_size != 0) return "EXISTS";
-    } else {
-        if ((flags & O_ACCMODE) == O_WRONLY) return "LOCAL_IO";
-        job.size = st.st_size;
-    }
-    return nullptr;
+    return job.fd < 0 ? "LOCAL_IO" : nullptr;
 }
 }
 
@@ -141,7 +131,7 @@ std::shared_ptr<FileJob> ParseFile(napi_env env, napi_callback_info info)
     else if (op == "upload") job->op = Operation::Upload;
     else return fail("INVALID_ARGUMENT");
     if (!String(env, args[1], job->path, 4095) || !ValidPath(job->path, job->op)) return fail("INVALID_PATH");
-    if (const char *error = LocalFile(*job, static_cast<int>(fd))) return fail(error);
+    if (const char *error = DuplicateLocalFile(*job, static_cast<int>(fd))) return fail(error);
     auto cb = std::make_shared<Callback>();
     if (napi_create_string_utf8(env, "SSHFiles", NAPI_AUTO_LENGTH, &name) != napi_ok ||
         napi_create_threadsafe_function(env, args[5], nullptr, name, 0, 1, nullptr, nullptr, nullptr,

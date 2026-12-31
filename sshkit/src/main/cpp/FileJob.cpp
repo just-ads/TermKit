@@ -1,4 +1,6 @@
 #include "FileJob.h"
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace sshfiles {
@@ -56,6 +58,23 @@ void FileJob::Progress(int64_t bytes)
         lastProgress = now;
         progress();
     }
+}
+
+std::string FileJob::ValidateLocalFile()
+{
+    if (op == Operation::List) return {};
+    struct stat st{};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return "LOCAL_IO";
+    const int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return "LOCAL_IO";
+    if (op == Operation::Download) {
+        if ((flags & O_ACCMODE) == O_RDONLY || (flags & O_APPEND)) return "LOCAL_IO";
+        if (st.st_size != 0) return "EXISTS";
+    } else {
+        if ((flags & O_ACCMODE) == O_WRONLY) return "LOCAL_IO";
+        size = st.st_size;
+    }
+    return {};
 }
 
 std::string FileJob::Run()

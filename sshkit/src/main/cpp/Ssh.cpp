@@ -18,7 +18,8 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
+#include <pthread.h>
+#include <unordered_set>
 #include <utility>
 #ifndef NDEBUG
 #define LOG_TAG "TermKitSSH"
@@ -53,9 +54,16 @@ struct Credentials {
     }
 };
 
-// A single worker owns all libssh2 objects and the TSFN producer reference.
-// A replacement can cancel both an active connection and a not-yet-started one.
+struct Client;
+struct Worker;
+struct Runtime {
+    std::unordered_set<Worker *> workers;
+};
+
 struct Request {
+    std::weak_ptr<Client> client;
+    std::mutex stateLock, outputLock;
+    std::condition_variable changed;
     std::string host, service, user, known;
     std::unique_ptr<Credentials> credentials = std::make_unique<Credentials>();
     napi_threadsafe_function notify = nullptr;
@@ -65,6 +73,7 @@ struct Request {
     std::shared_ptr<sshfiles::FileJob> file;
     bool verifying = false, confirmed = false, ready = false;
     Grid grid;
+    const SshPort *owner = nullptr; // Borrowed from the bridge until unbind, under stateLock.
     void *context = nullptr;
     Output output = nullptr;
     std::string input;
@@ -85,24 +94,27 @@ struct Request {
     }
 };
 
-std::mutex stateLock, outputLock;
-std::condition_variable changed;
-std::shared_ptr<Request> current;
-bool pending = false, stopping = false;
-napi_env owner = nullptr;
-std::thread worker;
+// Accessed only on the owning ArkTS thread. Each worker and native port targets
+// its own Request directly, so a stale port cannot resolve a later connection.
+struct Client {
+    Runtime *runtime;
+    std::shared_ptr<Request> current;
+    uint32_t sequence = 0;
+    bool disposed = false;
+};
 
 // Called with stateLock. A saturated counter already has a wakeup pending.
 void Wake(Request &request)
 {
-    changed.notify_one();
+    request.changed.notify_one();
     const uint64_t signal = 1;
     while (::write(request.wake, &signal, sizeof(signal)) < 0 && errno == EINTR) {}
 }
 
-void Cancel()
+void Cancel(const std::shared_ptr<Request> &current)
 {
     if (!current) return;
+    std::lock_guard lock(current->stateLock);
     current->cancelled = true;
     current->ready = false;
     current->credentials.reset();
@@ -110,34 +122,77 @@ void Cancel()
     Wake(*current);
 }
 
-void Bind(void *context, Output output)
+struct PortHandle : SshPort {
+    mutable std::atomic<unsigned> refs{1};
+    std::weak_ptr<Request> request;
+    mutable bool claimed = false; // Guarded by the owning request's stateLock.
+};
+
+const PortHandle *Handle(const SshPort *self)
 {
-    std::lock_guard barrier(outputLock);
-    std::lock_guard lock(stateLock);
-    if (!current) return;
+    return static_cast<const PortHandle *>(self);
+}
+
+void Retain(const SshPort *self) { ++Handle(self)->refs; }
+void Release(const SshPort *self) { if (--Handle(self)->refs == 0) delete Handle(self); }
+
+// Reserve the PTY before attaching a producer to the VT. The first valid
+// layout may happen later; do not start the shell until the sink exists.
+bool Claim(const SshPort *self)
+{
+    auto current = Handle(self)->request.lock();
+    if (!current) return false;
+    std::lock_guard lock(current->stateLock);
+    if (!current->ready || current->owner || Handle(self)->claimed) return false;
+    Handle(self)->claimed = true;
+    current->owner = self;
+    return true;
+}
+
+void Bind(const SshPort *self, void *context, Output output)
+{
+    auto current = Handle(self)->request.lock();
+    if (!current || !output) return;
+    std::lock_guard barrier(current->outputLock);
+    std::lock_guard lock(current->stateLock);
+    if (!current->ready || current->owner != self || current->output) return;
     current->context = context;
     current->output = output;
     Wake(*current);
 }
 
-void Unbind()
+void Unbind(const SshPort *self)
 {
-    Bind(nullptr, nullptr);
+    auto current = Handle(self)->request.lock();
+    if (!current) return;
+    // Emit can synchronously reply under stateLock. Never wait for output
+    // with stateLock held, even when the connection has already closed.
+    std::lock_guard barrier(current->outputLock);
+    std::lock_guard lock(current->stateLock);
+    if (current->owner != self) return;
+    current->output = nullptr;
+    current->context = nullptr;
+    current->owner = nullptr;
+    Wake(*current);
 }
 
-void Resize(uint16_t columns, uint16_t rows)
+void Resize(const SshPort *self, uint16_t columns, uint16_t rows)
 {
     if (!columns || !rows) return;
-    std::lock_guard lock(stateLock);
-    if (!current || current->cancelled) return;
+    auto current = Handle(self)->request.lock();
+    if (!current) return;
+    std::lock_guard lock(current->stateLock);
+    if (!current->ready || current->owner != self) return;
     current->grid = {columns, rows};
     Wake(*current);
 }
 
-bool Enqueue(const char *data, size_t size)
+bool Enqueue(const std::shared_ptr<Request> &current, const char *data, size_t size, const SshPort *sender = nullptr)
 {
-    std::lock_guard lock(stateLock);
-    if (!current || !current->ready || !data || size > MaxInput - current->input.size()) return false;
+    if (!current) return false;
+    std::lock_guard lock(current->stateLock);
+    if (!current->ready || (sender && current->owner != sender) || !data ||
+        size > MaxInput - current->input.size()) return false;
 #ifndef NDEBUG
     if (current->input.empty()) current->queued = Clock::now();
 #endif
@@ -146,10 +201,15 @@ bool Enqueue(const char *data, size_t size)
     return true;
 }
 
+bool PortWrite(const SshPort *self, const char *data, size_t size)
+{
+    return Enqueue(Handle(self)->request.lock(), data, size, self);
+}
+
 bool Emit(Request &request, const uint8_t *bytes, size_t size)
 {
     // A temporarily detached terminal must not block a file task on the worker.
-    std::lock_guard barrier(outputLock);
+    std::lock_guard barrier(request.outputLock);
     if (request.cancelled || !request.output) return false;
     request.output(request.context, bytes, size);
     return true;
@@ -170,16 +230,18 @@ void Deliver(napi_env env, napi_value callback, void *, void *data)
     std::unique_ptr<Event> event(static_cast<Event *>(data));
     if (!env || !callback) return;
     auto request = event->request.lock();
+    if (!request) return;
+    auto client = request->client.lock();
+    if (!client || client->current != request) return;
     auto &result = event->result;
     {
-        std::lock_guard lock(stateLock);
-        if (!request || request != current) return;
+        std::lock_guard lock(request->stateLock);
         if (result.state == State::Verify || result.state == State::Ready) {
             if (request->cancelled) return;
             if (result.state == State::Verify) request->verifying = true;
         } else {
             if (request->cancelled) result = {State::Closed, {}};
-            current.reset();
+            client->current.reset();
         }
     }
     static constexpr const char *names[] = {"verify", "changed", "ready", "error", "closed", "keyRejected"};
@@ -188,10 +250,7 @@ void Deliver(napi_env env, napi_value callback, void *, void *data)
         napi_create_string_utf8(env, names[static_cast<size_t>(result.state)], NAPI_AUTO_LENGTH, args) != napi_ok ||
         napi_create_string_utf8(env, result.detail.c_str(), result.detail.size(), args + 1) != napi_ok ||
         napi_call_function(env, receiver, callback, 2, args, nullptr) != napi_ok) {
-        {
-            std::lock_guard lock(stateLock);
-            if (current == request) Cancel();
-        }
+        if (client->current == request) Cancel(request);
         bool thrown = false;
         if (napi_is_exception_pending(env, &thrown) == napi_ok && !thrown)
             napi_throw_error(env, nullptr, "SSH 状态回调失败");
@@ -249,6 +308,8 @@ public:
 private:
     const std::shared_ptr<Request> &job;
     Request &request;
+    std::mutex &stateLock = request.stateLock;
+    std::condition_variable &changed = request.changed;
     int fd = -1;
     LIBSSH2_SESSION *session = nullptr;
     LIBSSH2_CHANNEL *channel = nullptr;
@@ -592,7 +653,11 @@ Result Transport::Pump(Grid grid)
             status = terminal(true);
             return status.state == State::Ready;
         };
-        auto code = file->Run();
+        std::string code;
+        if (!request.cancelled && !file->Cancelled()) code = file->ValidateLocalFile();
+        if (request.cancelled) code = "DISCONNECTED";
+        else if (file->Cancelled()) code = "CANCELLED";
+        else if (code.empty()) code = file->Run();
         {
             std::lock_guard lock(stateLock);
             request.file.reset();
@@ -603,47 +668,97 @@ Result Transport::Pump(Grid grid)
     return {State::Closed, {}};
 }
 
-void Work()
+// The TSFN owns this record until all queued events have drained. Disconnect
+// only signals cancellation, never waits for a resolver on the UI thread.
+struct Worker {
+    Runtime *runtime;
+    std::shared_ptr<Request> request;
+    pthread_t thread{};
+    bool started = false;
+
+    void Join()
+    {
+        if (!started) return;
+        pthread_join(thread, nullptr);
+        started = false;
+    }
+};
+
+void *Work(void *data)
 {
-    const bool initialized = libssh2_init(0) == 0;
-    for (;;) {
-        std::unique_lock lock(stateLock);
-        changed.wait(lock, [] { return pending || stopping; });
-        if (stopping) break;
-        auto request = current;
-        pending = false;
-        lock.unlock();
-        Result result = initialized ? Transport(request).Run() : Result{State::Error, "SSH 初始化失败"};
-        lock.lock();
+    auto request = static_cast<Worker *>(data)->request;
+    Result result = Transport(request).Run();
+    std::shared_ptr<sshfiles::FileJob> unfinished;
+    {
+        std::lock_guard lock(request->stateLock);
         request->ready = false;
         request->credentials.reset();
         request->input.clear();
-        auto unfinished = std::move(request->file);
-        const bool deliver = !stopping && request == current;
-        lock.unlock();
-        if (unfinished) unfinished->Complete("DISCONNECTED");
-        if (deliver && !Post(request, std::move(result))) {
-            std::lock_guard guard(stateLock);
-            if (request == current) current.reset();
-        }
-        request->Release();
+        unfinished = std::move(request->file);
     }
-    if (initialized) libssh2_exit();
+    if (unfinished) unfinished->Complete("DISCONNECTED");
+    Post(request, std::move(result));
+    request->Release();
+    return nullptr;
 }
 
-void Cleanup(void *)
+void FinishWorker(napi_env, void *data, void *)
 {
-    {
-        std::lock_guard lock(stateLock);
-        stopping = true;
-        Cancel();
-        current.reset();
-        pending = false;
-        changed.notify_one();
+    std::unique_ptr<Worker> worker(static_cast<Worker *>(data));
+    if (worker->runtime) worker->runtime->workers.erase(worker.get());
+    Cancel(worker->request);
+    worker->Join();
+}
+
+std::mutex libraryLock;
+size_t environments = 0;
+
+void Cleanup(void *data)
+{
+    std::unique_ptr<Runtime> runtime(static_cast<Runtime *>(data));
+    for (auto *worker : runtime->workers) Cancel(worker->request);
+    for (auto *worker : runtime->workers) {
+        worker->Join();
+        worker->runtime = nullptr;
     }
-    if (worker.joinable()) worker.join();
-    std::lock_guard lock(stateLock);
-    owner = nullptr;
+    std::lock_guard lock(libraryLock);
+    if (--environments == 0) libssh2_exit();
+}
+
+constexpr napi_type_tag ClientTag{0x23073962b5a2439aULL, 0x920643acfa37d615ULL};
+
+std::shared_ptr<Client> Receiver(napi_env env, napi_callback_info info)
+{
+    napi_value self;
+    void *data = nullptr;
+    bool matches = false;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, &self, nullptr) != napi_ok ||
+        napi_check_object_type_tag(env, self, &ClientTag, &matches) != napi_ok || !matches ||
+        napi_unwrap(env, self, &data) != napi_ok || !data) {
+        napi_throw_type_error(env, nullptr, "SSH 接口必须由原连接实例调用");
+        return nullptr;
+    }
+    return *static_cast<std::shared_ptr<Client> *>(data);
+}
+
+void DisposeClient(Client &client)
+{
+    client.disposed = true;
+    Cancel(client.current);
+    client.current.reset();
+}
+
+void FinalizeClient(napi_env, void *data, void *)
+{
+    std::unique_ptr<std::shared_ptr<Client>> handle(static_cast<std::shared_ptr<Client> *>(data));
+    DisposeClient(**handle);
+}
+
+napi_value Dispose(napi_env env, napi_callback_info info)
+{
+    auto client = Receiver(env, info);
+    if (client) DisposeClient(*client);
+    return nullptr;
 }
 
 bool Text(napi_env env, napi_value arg, std::string &value, size_t limit)
@@ -656,7 +771,14 @@ bool Text(napi_env env, napi_value arg, std::string &value, size_t limit)
 
 napi_value Connect(napi_env env, napi_callback_info info)
 {
+    auto client = Receiver(env, info);
+    if (!client) return nullptr;
+    if (client->disposed) {
+        napi_throw_error(env, "DISPOSED", "SSH 实例已释放");
+        return nullptr;
+    }
     auto request = std::make_shared<Request>();
+    request->client = client;
     auto &credentials = *request->credentials;
     napi_value args[8], name;
     size_t count = 8;
@@ -683,42 +805,56 @@ napi_value Connect(napi_env env, napi_callback_info info)
         }
     }
     request->service = std::to_string(static_cast<int>(port));
+    auto worker = std::make_unique<Worker>();
+    worker->request = request;
+    worker->runtime = client->runtime;
     if (request->wake < 0 || napi_create_string_utf8(env, "SSHKit", NAPI_AUTO_LENGTH, &name) != napi_ok ||
-        napi_create_threadsafe_function(env, args[5], nullptr, name, 0, 1, nullptr, nullptr, nullptr,
+        napi_create_threadsafe_function(env, args[5], nullptr, name, 0, 1, worker.get(), FinishWorker, nullptr,
             Deliver, &request->notify) != napi_ok) {
         napi_throw_error(env, nullptr, "无法启动 SSH 连接");
         return nullptr;
     }
-    std::lock_guard lock(stateLock);
-    Cancel();
-    current = std::move(request);
-    pending = true;
-    changed.notify_one();
+    auto *record = worker.release();
+    client->runtime->workers.insert(record);
+    if (pthread_create(&record->thread, nullptr, Work, record) != 0) {
+        request->Release();
+        napi_throw_error(env, nullptr, "无法创建 SSH 工作线程");
+        return nullptr;
+    }
+    record->started = true;
+    Cancel(client->current);
+    client->current = std::move(request);
     return nullptr;
 }
 
-napi_value Confirm(napi_env, napi_callback_info)
+napi_value Confirm(napi_env env, napi_callback_info info)
 {
-    std::lock_guard lock(stateLock);
-    if (current && current->verifying && !current->cancelled) {
+    auto client = Receiver(env, info);
+    if (!client || !client->current) return nullptr;
+    auto current = client->current;
+    std::lock_guard lock(current->stateLock);
+    if (current->verifying && !current->cancelled) {
         current->verifying = false;
         current->confirmed = true;
-        changed.notify_one();
+        current->changed.notify_one();
     }
     return nullptr;
 }
 
-napi_value Disconnect(napi_env, napi_callback_info)
+napi_value Disconnect(napi_env env, napi_callback_info info)
 {
-    std::lock_guard lock(stateLock);
-    Cancel();
+    auto client = Receiver(env, info);
+    if (client) Cancel(client->current);
     return nullptr;
 }
 
-napi_value Probe(napi_env, napi_callback_info)
+napi_value Probe(napi_env env, napi_callback_info info)
 {
-    std::lock_guard lock(stateLock);
-    if (current && current->ready) {
+    auto client = Receiver(env, info);
+    if (!client || !client->current) return nullptr;
+    auto current = client->current;
+    std::lock_guard lock(current->stateLock);
+    if (current->ready) {
         current->probe = true;
         Wake(*current);
     }
@@ -727,11 +863,13 @@ napi_value Probe(napi_env, napi_callback_info)
 
 napi_value Write(napi_env env, napi_callback_info info)
 {
+    auto client = Receiver(env, info);
+    if (!client) return nullptr;
     napi_value arg, result;
     size_t count = 1;
     std::string data;
     const bool ok = napi_get_cb_info(env, info, &count, &arg, nullptr, nullptr) == napi_ok && count == 1 &&
-        Text(env, arg, data, MaxInput) && Enqueue(data.data(), data.size());
+        Text(env, arg, data, MaxInput) && Enqueue(client->current, data.data(), data.size());
     if (napi_get_boolean(env, ok, &result) != napi_ok) {
         napi_throw_error(env, nullptr, "无法返回 SSH 写入状态");
         return nullptr;
@@ -739,11 +877,26 @@ napi_value Write(napi_env env, napi_callback_info info)
     return result;
 }
 
-napi_value Port(napi_env env, napi_callback_info)
+napi_value Port(napi_env env, napi_callback_info info)
 {
-    static SshPort port{Bind, Resize, Unbind, Enqueue};
+    auto client = Receiver(env, info);
+    if (!client) return nullptr;
+    auto current = client->current;
+    if (current) {
+        std::lock_guard lock(current->stateLock);
+        if (!current->ready) current.reset();
+    }
+    if (!current) {
+        napi_throw_error(env, "NOT_READY", "SSH 连接未就绪");
+        return nullptr;
+    }
+    auto *port = new PortHandle();
+    static_cast<SshPort &>(*port) = {3, Retain, Release, Claim, Bind, Resize, Unbind, PortWrite};
+    port->request = current;
     napi_value value;
-    if (napi_create_external(env, &port, nullptr, nullptr, &value) != napi_ok) {
+    auto release = [](napi_env, void *data, void *) { Release(static_cast<SshPort *>(data)); };
+    if (napi_create_external(env, static_cast<SshPort *>(port), release, nullptr, &value) != napi_ok) {
+        Release(port);
         napi_throw_error(env, nullptr, "无法创建 SSH 终端接口");
         return nullptr;
     }
@@ -752,17 +905,23 @@ napi_value Port(napi_env env, napi_callback_info)
 
 napi_value StartFile(napi_env env, napi_callback_info info)
 {
-    static uint32_t sequence = 0;
+    auto client = Receiver(env, info);
+    if (!client) return nullptr;
+    auto current = client->current;
+    if (!current) {
+        napi_throw_error(env, "NOT_READY", "NOT_READY");
+        return nullptr;
+    }
     auto file = sshfiles::ParseFile(env, info);
     if (!file) return nullptr;
-    std::lock_guard lock(stateLock);
-    if (!current || !current->ready || current->cancelled || current->file) {
-        const char *code = current && current->file ? "BUSY" : "NOT_READY";
+    std::lock_guard lock(current->stateLock);
+    if (!current->ready || current->cancelled || current->file) {
+        const char *code = current->file ? "BUSY" : "NOT_READY";
         napi_throw_error(env, code, code);
         return nullptr;
     }
     napi_value id;
-    file->id = ++sequence;
+    file->id = ++client->sequence;
     if (napi_create_uint32(env, file->id, &id) != napi_ok) return nullptr;
     current->file = std::move(file);
     Wake(*current);
@@ -771,14 +930,17 @@ napi_value StartFile(napi_env env, napi_callback_info info)
 
 napi_value CancelFile(napi_env env, napi_callback_info info)
 {
+    auto client = Receiver(env, info);
+    if (!client) return nullptr;
+    auto current = client->current;
     napi_value arg, value;
     size_t count = 1;
     double id;
     bool accepted = false;
-    if (napi_get_cb_info(env, info, &count, &arg, nullptr, nullptr) == napi_ok && count == 1 &&
+    if (current && napi_get_cb_info(env, info, &count, &arg, nullptr, nullptr) == napi_ok && count == 1 &&
         napi_get_value_double(env, arg, &id) == napi_ok) {
-        std::lock_guard lock(stateLock);
-        if (current && current->file && current->file->id == id && current->file->Cancel()) {
+        std::lock_guard lock(current->stateLock);
+        if (current->file && current->file->id == id && current->file->Cancel()) {
             accepted = true;
             Wake(*current);
         }
@@ -787,9 +949,10 @@ napi_value CancelFile(napi_env env, napi_callback_info info)
     return value;
 }
 
-napi_value Init(napi_env env, napi_value exports)
+napi_value CreateClient(napi_env env, napi_callback_info info)
 {
     napi_property_descriptor methods[] = {
+        {"dispose", nullptr, Dispose, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startFile", nullptr, StartFile, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cancelFile", nullptr, CancelFile, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"connect", nullptr, Connect, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -799,15 +962,39 @@ napi_value Init(napi_env env, napi_value exports)
         {"write", nullptr, Write, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"port", nullptr, Port, nullptr, nullptr, nullptr, napi_default, nullptr}
     };
-    std::lock_guard lock(stateLock);
-    if (owner || napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods) != napi_ok ||
-        napi_add_env_cleanup_hook(env, Cleanup, nullptr) != napi_ok) {
+    napi_value value;
+    void *runtime = nullptr;
+    auto handle = std::make_unique<std::shared_ptr<Client>>(std::make_shared<Client>());
+    if (napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &runtime) != napi_ok || !runtime ||
+        napi_create_object(env, &value) != napi_ok || napi_type_tag_object(env, value, &ClientTag) != napi_ok ||
+        napi_define_properties(env, value, sizeof(methods) / sizeof(methods[0]), methods) != napi_ok ||
+        napi_wrap(env, value, handle.get(), FinalizeClient, nullptr, nullptr) != napi_ok) {
+        napi_throw_error(env, nullptr, "无法创建 SSH 实例");
+        return nullptr;
+    }
+    (*handle)->runtime = static_cast<Runtime *>(runtime);
+    handle.release();
+    return value;
+}
+
+napi_value Init(napi_env env, napi_value exports)
+{
+    auto runtime = std::make_unique<Runtime>();
+    napi_property_descriptor factory{"createClient", nullptr, CreateClient, nullptr, nullptr, nullptr,
+        napi_default, runtime.get()};
+    std::lock_guard lock(libraryLock);
+    if (!environments && libssh2_init(0) != 0) {
+        napi_throw_error(env, nullptr, "SSH 初始化失败");
+        return nullptr;
+    }
+    if (napi_define_properties(env, exports, 1, &factory) != napi_ok ||
+        napi_add_env_cleanup_hook(env, Cleanup, runtime.get()) != napi_ok) {
+        if (!environments) libssh2_exit();
         napi_throw_error(env, nullptr, "SSH 模块注册失败");
         return nullptr;
     }
-    owner = env;
-    stopping = false;
-    worker = std::thread(Work);
+    ++environments;
+    runtime.release();
     return exports;
 }
 } // namespace

@@ -42,6 +42,7 @@ struct FileJob {
     bool Tick() { return yield(false); }
     bool AddEntry(const std::string &name, const char *type, int64_t length);
     void Progress(int64_t bytes);
+    std::string ValidateLocalFile();
     std::string Run();
     void Complete(std::string code);
 
