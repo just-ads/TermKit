@@ -19,6 +19,7 @@
 *.cer
 *.keystore
 third_party/vt/
+/termkit/src/main/resources/rawfile/licenses/termkit/
 .hvigor/
 .idea/
 .cxx/

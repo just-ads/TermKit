@@ -90,6 +90,9 @@ def main():
                 shutil.copy2(license_file, dest)
         if (source / 'licenses').is_dir():
             shutil.copytree(source / 'licenses', dest, dirs_exist_ok=True)
+    notices = ROOT / 'termkit/src/main/resources/rawfile/licenses/termkit'
+    shutil.copytree(OUTPUT / 'licenses', notices, dirs_exist_ok=True)
+    shutil.copy2(OUTPUT / 'LICENSE', notices / 'libghostty-vt-LICENSE.txt')
     print(f'libghostty-vt {REV} => {OUTPUT}')
 
 
