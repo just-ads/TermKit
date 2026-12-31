@@ -64,11 +64,13 @@ export class FileCommands {
   private readonly session: SshConnection;
   private readonly id: number;
   private readonly ui: UIContext;
+  private readonly selected: () => boolean;
 
-  constructor(session: SshConnection, ui: UIContext) {
+  constructor(session: SshConnection, ui: UIContext, selected: () => boolean) {
     this.session = session;
     this.id = session.generation;
     this.ui = ui;
+    this.selected = selected;
   }
 
   private checkSession(): void {
@@ -294,6 +296,7 @@ export class FileCommands {
       } catch (error) {
         if (!upload || force || (error as FileError).code !== 'EXISTS') throw error as Error;
         this.checkSession();
+        if (!this.selected()) return { message: '目标文件已存在，重新提交命令可确认覆盖。', input: raw };
         const confirmed = await this.confirmOverwrite(path);
         this.checkSession();
         if (!confirmed) return { message: '已取消覆盖。', input: raw };
