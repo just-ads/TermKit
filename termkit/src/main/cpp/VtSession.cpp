@@ -117,12 +117,15 @@ bool VtSession::Resize(uint16_t columns, uint16_t rows, uint32_t cellWidth, uint
     return terminal && ghostty_terminal_resize(terminal, columns, rows, cellWidth, cellHeight) == GHOSTTY_SUCCESS;
 }
 
-bool VtSession::SetReply(void (*callback)(const char *, size_t))
+bool VtSession::SetReply(void *context, void (*callback)(void *, const char *, size_t))
 {
     // Installed before the first input batch. Ghostty calls back synchronously during Feed.
+    std::lock_guard lock(mutex);
+    replyContext = context;
     reply = callback;
     GhosttyTerminalWritePtyFn send = [](GhosttyTerminal, void *context, const uint8_t *bytes, size_t length) {
-        static_cast<VtSession *>(context)->reply(reinterpret_cast<const char *>(bytes), length);
+        auto *vt = static_cast<VtSession *>(context);
+        vt->reply(vt->replyContext, reinterpret_cast<const char *>(bytes), length);
     };
     return ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_USERDATA, this) == GHOSTTY_SUCCESS &&
         ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_WRITE_PTY, reinterpret_cast<const void *>(send)) == GHOSTTY_SUCCESS;

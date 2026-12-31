@@ -1,4 +1,5 @@
 #include "Selection.h"
+#include "TerminalCore.h"
 #include "VtSession.h"
 
 #include <chrono>
@@ -31,7 +32,7 @@ static void CheckPaste()
     VtSession session;
     std::string out;
     Check(!session.EncodePaste("x", out), "paste before Init");
-    Check(session.Init() && session.SetReply([](const char*, size_t) {
+    Check(session.Init() && session.SetReply(nullptr, [](void *, const char*, size_t) {
         Check(false, "paste must not write to the PTY");
     }), "paste init");
     Check(session.EncodePaste("中文🙂\t", out) && out == "中文🙂\t", "single-line UTF-8 paste");
@@ -302,7 +303,7 @@ static void CheckAlternateScreen()
     Frame frame;
     Check(session.Init() && session.Resize(24, 4, 8, 16), "alternate grid");
     static std::string reply;
-    Check(session.SetReply([](const char *bytes, size_t size) { reply.append(bytes, size); }), "PTY reply hook");
+    Check(session.SetReply(nullptr, [](void *, const char *bytes, size_t size) { reply.append(bytes, size); }), "PTY reply hook");
     session.Feed("\x1b[6", 3);
     Check(reply.empty(), "incomplete cursor query");
     session.Feed("n", 1);
@@ -332,8 +333,58 @@ static void CheckAlternateScreen()
           "restore primary history");
 }
 
+struct ProbeSource {
+    TerminalSink sink{};
+    int starts = 0, stops = 0, sizes = 0, draws = 0;
+    std::string replies;
+
+    TerminalSource Source()
+    {
+        return {this, [](void *p, TerminalSink sink) {
+            auto &self = *static_cast<ProbeSource *>(p);
+            Check(self.sizes == 1, "PTY size before first byte");
+            ++self.starts;
+            self.sink = sink;
+        }, [](void *p) { ++static_cast<ProbeSource *>(p)->stops; },
+        [](void *p, uint16_t, uint16_t) { ++static_cast<ProbeSource *>(p)->sizes; },
+        [](void *p, const char *bytes, size_t n) { static_cast<ProbeSource *>(p)->replies.append(bytes, n); }};
+    }
+    void Feed(const std::string &data) { sink.write(sink.context, data.data(), data.size()); }
+    static void Dirty(void *p, size_t, long long) { ++static_cast<ProbeSource *>(p)->draws; }
+};
+
+static void CheckSessionLifetime()
+{
+    ProbeSource a, b, pending;
+    {
+        TerminalCore first, second, unopened;
+        Check(first.vt.Init() && second.vt.Init() && unopened.vt.Init(), "independent VTs");
+        Check(unopened.Attach(pending.Source()) && !pending.starts, "wait for valid layout");
+        Check(first.Attach(a.Source()) && !first.Attach(b.Source()) && first.Resize(24, 4, 8), "source first");
+        Check(second.Resize(24, 4, 8) && second.Attach(b.Source()), "layout first");
+        first.SetView(&a, ProbeSource::Dirty);
+        a.Feed("history\r\nmain\r\n2\r\n3\r\n4");
+        Frame frame;
+        Check(first.vt.Scroll(-1) && first.vt.Snapshot(frame) && !frame.following, "reading before detach");
+        first.SetView(nullptr, nullptr);
+        a.Feed("\r\n5\x1b[6n");
+        b.Feed("\x1b[?1049hother\x1b[6n");
+        Check(a.draws == 1 && !b.draws && a.replies == "\x1b[4;2R" && b.replies == "\x1b[1;6R",
+              "hidden sessions answer own PTY without scheduling frames");
+        first.SetView(&a, ProbeSource::Dirty);
+        Check(first.Resize(24, 4, 8) && a.sizes == 1 && a.starts == 1 && !a.stops, "reattach without replay");
+        Check(first.vt.Snapshot(frame) && !frame.following && At(frame, 0, 0).text == "history", "reading row survives");
+        Check(first.vt.Follow() && first.vt.Snapshot(frame) && At(frame, 0, 3).text == "5", "latest hidden output");
+        Check(second.vt.Snapshot(frame) && At(frame, 0, 0).text == "other", "independent alternate screen");
+        Check(first.Resize(24, 6, 8) && a.sizes == 2 && b.sizes == 1, "resize only bound PTY");
+        first.SetView(nullptr, nullptr);
+    }
+    Check(a.stops == 1 && b.stops == 1 && pending.stops == 1, "stop once even before layout");
+}
+
 int main()
 {
+    CheckSessionLifetime();
     CheckPaste();
     CheckAlternateScreen();
     CheckResize();

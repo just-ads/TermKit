@@ -25,7 +25,9 @@
 #include "VtSession.h"
 #include "Selection.h"
 #include <algorithm>
-#include "include/TerminalPort.h"
+#include <atomic>
+#include "TerminalCore.h"
+#include <unordered_map>
 #include <memory>
 #include <cmath>
 #include <window_manager/oh_display_manager.h>
@@ -209,7 +211,6 @@ public:
     GpuSurface &operator=(const GpuSurface &) = delete;
     ~GpuSurface()
     {
-        if (surface) OH_Drawing_SurfaceDestroy(surface);
         if (context) OH_Drawing_GpuContextDestroy(context);
         if (library) dlclose(library);
     }
@@ -224,23 +225,20 @@ public:
         context = create();
         return context != nullptr;
     }
-    bool Resize(OHNativeWindow *window, int width, int height)
+    bool Present(OHNativeWindow *window, Viewport size, const Frame &frame, int unit, int offset, const TextLayer &layer)
     {
-        if (surface) OH_Drawing_SurfaceDestroy(surface);
-        OH_Drawing_Image_Info info{width, height, COLOR_FORMAT_RGBA_8888, ALPHA_FORMAT_OPAQUE};
-        surface = open(context, info, window);
-        return surface != nullptr;
-    }
-    bool Present(const Frame &frame, int unit, int offset, const TextLayer &layer)
-    {
-        auto canvas = OH_Drawing_SurfaceGetCanvas(surface);
+        // Vulkan acquires one window buffer at surface creation. Flush submits it without acquiring the next one.
+        OH_Drawing_Image_Info info{size.width, size.height, COLOR_FORMAT_RGBA_8888, ALPHA_FORMAT_OPAQUE};
+        std::unique_ptr<OH_Drawing_Surface, decltype(&OH_Drawing_SurfaceDestroy)> surface(
+            open(context, info, window), OH_Drawing_SurfaceDestroy);
+        if (!surface) return false;
+        auto canvas = OH_Drawing_SurfaceGetCanvas(surface.get());
         return canvas && PaintText(canvas, unit, frame, offset, layer) &&
-            PaintCursor(canvas, unit, frame, offset) && flush(surface) == OH_DRAWING_SUCCESS;
+            PaintCursor(canvas, unit, frame, offset) && flush(surface.get()) == OH_DRAWING_SUCCESS;
     }
 private:
     void *library = nullptr;
     OH_Drawing_GpuContext *context = nullptr;
-    OH_Drawing_Surface *surface = nullptr;
     decltype(&OH_Drawing_SurfaceCreateOnScreen) open = nullptr;
     decltype(&OH_Drawing_SurfaceFlush) flush = nullptr;
 };
@@ -311,6 +309,14 @@ class RenderTarget {
 public:
     explicit RenderTarget(OHNativeWindow *window) : window(window), useGpu(OH_GetSdkApiVersion() >= 16) {}
 
+    void ClearSession()
+    {
+        last = {};
+        layer.clear();
+        lastUnit = 0;
+        reused = false;
+    }
+
     bool Present(Viewport size, const Frame &frame, const Grid &grid, double offset)
     {
         const int shift = int(std::round(offset));
@@ -338,8 +344,7 @@ private:
                     gpu = std::make_unique<GpuSurface>();
                     if (!gpu->Init()) gpu.reset();
                 }
-                if (gpu && (!resize || gpu->Resize(window, size.width, size.height)) &&
-                    gpu->Present(frame, grid.unit, offset, layer)) {
+                if (gpu && gpu->Present(window, size, frame, grid.unit, offset, layer)) {
                     if (resize) OH_LOG_INFO(LOG_APP, "GPU target ready attempt=%{public}d", attempt + 1);
                     return true;
                 }
@@ -383,7 +388,9 @@ struct FeedTiming {
     unsigned chunks = 0;
 };
 #endif
+struct ViewportEvents;
 struct Gate {
+    Gate(TerminalCore &owner, ViewportEvents &events) : core(owner), session(owner.vt), events(events) {}
 #ifndef NDEBUG
     FeedTiming timing;
 #endif
@@ -400,8 +407,9 @@ struct Gate {
     int frozenUnit = 0, frozenShift = 0;
     SelectionSpan selection;
     bool browsed = false;
-    VtSession session;
-    TerminalSource source{};
+    TerminalCore &core;
+    VtSession &session;
+    ViewportEvents &events;
     std::mutex mutex;
     std::condition_variable cv;
     bool tick = false;
@@ -409,11 +417,8 @@ struct Gate {
     bool dirty = false;
 };
 
-// Single surface: keep no window pointer or heap ticket in the VSync callback.
-std::mutex callbackMutex;
-napi_threadsafe_function viewportListener = nullptr;
-
 struct ScrollMetrics {
+    std::weak_ptr<void> epoch;
     bool following;
     double extent;
     double top;
@@ -421,38 +426,77 @@ struct ScrollMetrics {
     int selectionRequest;
 };
 
-bool NotifyViewport(bool following, double extent = 0, double top = 0, int rowHeight = 0, int request = 0)
-{
-    std::lock_guard guard(callbackMutex);
-    if (!viewportListener) return false;
-    auto metrics = new ScrollMetrics{following, extent, top, rowHeight, request};
-    const auto status = napi_call_threadsafe_function(viewportListener, metrics, napi_tsfn_nonblocking);
-    if (status != napi_ok) delete metrics;
-    if (status == napi_closing) viewportListener = nullptr;
-    else if (status != napi_ok) OH_LOG_ERROR(LOG_APP, "Viewport notification failed");
-    return status == napi_ok;
-}
-std::weak_ptr<Gate> target;
-uintptr_t generation = 0;
+struct ViewportEvents {
+    napi_threadsafe_function listener = nullptr;
+    std::shared_ptr<void> epoch;
+
+    // Only replace the listener after draining this surface's worker. Queued
+    // notifications must not keep either a view or a new binding alive.
+    void Reset()
+    {
+        epoch.reset();
+        if (listener) napi_release_threadsafe_function(listener, napi_tsfn_abort);
+        listener = nullptr;
+    }
+
+    bool Notify(bool following, double extent = 0, double top = 0, int rowHeight = 0, int request = 0)
+    {
+        if (!listener) return false;
+        auto metrics = new ScrollMetrics{epoch, following, extent, top, rowHeight, request};
+        const auto status = napi_call_threadsafe_function(listener, metrics, napi_tsfn_nonblocking);
+        if (status != napi_ok) delete metrics;
+        if (status == napi_closing) listener = nullptr;
+        else if (status != napi_ok) OH_LOG_ERROR(LOG_APP, "Viewport notification failed");
+        return status == napi_ok;
+    }
+};
+
+// Native callbacks supply only a component or an opaque VSync ticket. Routes
+// never own render resources and their locks never cover a render or a drain.
+template<class Key, class Value>
+class Routes {
+public:
+    void Add(Key key, const std::shared_ptr<Value> &value)
+    {
+        std::lock_guard lock(mutex);
+        entries[key] = value;
+    }
+
+    std::shared_ptr<Value> Find(Key key)
+    {
+        std::lock_guard lock(mutex);
+        auto it = entries.find(key);
+        return it == entries.end() ? nullptr : it->second.lock();
+    }
+
+    void Remove(Key key, Value *owner)
+    {
+        std::lock_guard lock(mutex);
+        auto it = entries.find(key);
+        if (it == entries.end()) return;
+        auto active = it->second.lock();
+        if (!active || active.get() == owner) entries.erase(it);
+    }
+
+private:
+    std::mutex mutex;
+    std::unordered_map<Key, std::weak_ptr<Value>> entries;
+};
+
+Routes<void *, Gate> ticks;
 
 void Tick(long long, void *data)
 {
-    std::lock_guard guard(callbackMutex);
-    if (reinterpret_cast<uintptr_t>(data) != generation) return;
-    if (auto gate = target.lock()) {
+    if (auto gate = ticks.Find(data)) {
         std::lock_guard lock(gate->mutex);
         gate->tick = true;
         gate->cv.notify_all();
     }
 }
 
-void Write(void *context, const char *data, size_t size)
+void Invalidate(void *context, size_t size, [[maybe_unused]] long long begin)
 {
     auto &gate = *static_cast<Gate *>(context);
-#ifndef NDEBUG
-    const auto begin = PerfUs();
-#endif
-    gate.session.Feed(data, size);
 #ifndef NDEBUG
     const auto parsed = PerfUs();
 #endif
@@ -472,20 +516,14 @@ void Write(void *context, const char *data, size_t size)
     gate.cv.notify_one();
 }
 
-void Render(OHNativeWindow *window, std::shared_ptr<Gate> gate)
+void Render(RenderTarget &output, const std::shared_ptr<Gate> &gate)
 {
-    if (!gate->session.Init()) { OH_LOG_ERROR(LOG_APP, "VT init failed"); return; }
-    RenderTarget output(window);
     unsigned failures = 0;
     auto vsync = OH_NativeVSync_Create("TermKit", 7);
     bool clockFailed = false;
-    void *ticket;
-    {
-        std::lock_guard guard(callbackMutex);
-        target = gate;
-        ticket = reinterpret_cast<void *>(++generation);
-    }
-    TerminalSource source{};
+    static std::atomic<uintptr_t> nextTicket{1};
+    auto ticket = reinterpret_cast<void *>(nextTicket.fetch_add(1, std::memory_order_relaxed));
+    ticks.Add(ticket, gate);
     Viewport active{};
     int activeHeight = 0;
     bool following = true;
@@ -502,7 +540,7 @@ void Render(OHNativeWindow *window, std::shared_ptr<Gate> gate)
         std::unique_lock lock(gate->mutex);
         gate->cv.wait(lock, [&]{
             return gate->stopped || (gate->size.width > 0 && (gate->frozen.lines.empty() ?
-                (gate->dirty || gate->selectionRequest || (!source.start && gate->source.start)) : gate->scrollTop >= 0));
+                (gate->dirty || gate->selectionRequest) : gate->scrollTop >= 0));
         });
         if (gate->stopped) break;
         if (history && gate->frozen.lines.empty()) {
@@ -520,9 +558,7 @@ void Render(OHNativeWindow *window, std::shared_ptr<Gate> gate)
             const auto resizeStart = PerfUs();
 #endif
             if (!ComputeGrid({size.width, visible}, next)) { OH_LOG_ERROR(LOG_APP, "Invalid display metrics"); break; }
-            const bool changed = next.columns != grid.columns || next.rows != grid.rows;
-            if ((changed || next.unit != grid.unit) &&
-                !gate->session.Resize(next.columns, next.rows, next.unit, 2 * next.unit)) {
+            if (!gate->core.Resize(next.columns, next.rows, next.unit)) {
                 OH_LOG_ERROR(LOG_APP, "VT resize failed");
                 break;
             }
@@ -532,21 +568,9 @@ void Render(OHNativeWindow *window, std::shared_ptr<Gate> gate)
             remainder = 0;
             extent = -1;
             grid = next;
-            if (changed && source.resize) source.resize(grid.columns, grid.rows);
 #ifndef NDEBUG
             OH_LOG_INFO(LOG_APP, "TKPerf resizeUs=%{public}lld surfaceChanged=%{public}d rows=%{public}d", PerfUs() - resizeStart, surfaceChanged, grid.rows);
 #endif
-            continue;
-        }
-        if (!source.start && gate->source.start) {
-            source = gate->source;
-            lock.unlock();
-            if (source.reply && !gate->session.SetReply(source.reply)) {
-                OH_LOG_ERROR(LOG_APP, "VT reply setup failed");
-                break;
-            }
-            source.start({gate.get(), Write});
-            if (source.resize) source.resize(grid.columns, grid.rows);
             continue;
         }
         if (gate->selectionRequest && !refresh && !failures && !frame.lines.empty() && !gate->follow &&
@@ -582,7 +606,7 @@ void Render(OHNativeWindow *window, std::shared_ptr<Gate> gate)
             const double position = double(gate->frozen.topRow) * height - gate->frozenShift;
             const double limit = double(gate->frozen.historyRows) * height;
             lock.unlock();
-            const bool sent = NotifyViewport(following, limit, position, height, ok ? request : -request);
+            const bool sent = gate->events.Notify(following, limit, position, height, ok ? request : -request);
             lock.lock();
             if ((!ok || !sent) && gate->selectionRequest == request) {
                 gate->selectionRequest = 0;
@@ -592,8 +616,9 @@ void Render(OHNativeWindow *window, std::shared_ptr<Gate> gate)
             }
             continue;
         }
-        // ArkUI already sampled the drag during layout. Don't wait a second display cycle.
-        if (gate->scrollTop < 0 && !gate->quickEcho) {
+        // The first frame replaces the previous session. Submit it immediately,
+        // just like a drag already sampled by ArkUI during layout.
+        if (!frame.lines.empty() && gate->scrollTop < 0 && !gate->quickEcho) {
             lock.unlock();
             const bool requested = vsync && OH_NativeVSync_RequestFrame(vsync, Tick, ticket) == 0;
             lock.lock();
@@ -628,7 +653,6 @@ void Render(OHNativeWindow *window, std::shared_ptr<Gate> gate)
             OH_LOG_ERROR(LOG_APP, "VT viewport update failed");
             break;
         }
-        if (source.frameBegin) source.frameBegin();
         const bool snapshot = refresh || moved || follow;
         if (snapshot && !gate->session.Snapshot(frame, true)) {
             OH_LOG_ERROR(LOG_APP, "VT snapshot failed"); break;
@@ -639,7 +663,6 @@ void Render(OHNativeWindow *window, std::shared_ptr<Gate> gate)
         const auto paintStart = PerfUs();
 #endif
         if (!output.Present(active, frame, grid, remainder)) {
-            if (source.frameEnd) source.frameEnd();
             if (!failures) OH_LOG_ERROR(LOG_APP, "CPU submission failed, retrying with session attached");
             const auto delay = std::chrono::milliseconds(32 << std::min(failures, 5u));
             ++failures;
@@ -661,12 +684,11 @@ void Render(OHNativeWindow *window, std::shared_ptr<Gate> gate)
                 paintStart - snapshotStart, submitted - paintStart, output.ReusedText());
         }
 #endif
-        if (source.frameEnd) source.frameEnd();
         const double maxTop = double(frame.historyRows) * height;
         if (following != frame.following || extent != maxTop || follow) {
             following = frame.following;
             extent = maxTop;
-            NotifyViewport(following, extent, double(frame.topRow) * height - remainder, height);
+            gate->events.Notify(following, extent, double(frame.topRow) * height - remainder, height);
         }
     }
     {
@@ -674,38 +696,126 @@ void Render(OHNativeWindow *window, std::shared_ptr<Gate> gate)
         gate->stopped = true;
         gate->cv.notify_all();
     }
-    if (source.stop) source.stop();
+    ticks.Remove(ticket, gate.get());
     if (vsync) OH_NativeVSync_Destroy(vsync);
 }
 
-std::shared_ptr<Gate> current;
-TerminalSource attached{};
-std::thread worker;
-// XComponent onLoad and surface callbacks are serialized on the UI thread.
-void Attach(TerminalSource source)
-{
-    attached = source;
-    if (!current) return;
-    std::lock_guard lock(current->mutex);
-    current->source = source;
-    current->cv.notify_one();
-}
-void Stop(OH_NativeXComponent *, void *)
-{
-    if (!current) return;
+class Surface;
+struct SessionHandle : TerminalPort {
+    Surface *view = nullptr;
+    std::unique_ptr<TerminalCore> core = std::make_unique<TerminalCore>();
+};
+
+using Component = OH_NativeXComponent;
+Routes<Component *, Surface> surfaces;
+
+// A physical window owns one thread and target, even between bindings. Only
+// the worker clears job, after Render has released all references to the VT.
+class WindowWorker {
+public:
+    explicit WindowWorker(void *window) : window(window), thread(&WindowWorker::Run, this) {}
+
+    ~WindowWorker()
     {
-        std::lock_guard lock(current->mutex);
-        current->stopped = true;
-        current->cv.notify_one();
+        Drain();
+        {
+            std::lock_guard lock(mutex);
+            closing = true;
+            cv.notify_one();
+        }
+        thread.join();
     }
-    worker.join();
+
+    void Submit(const std::shared_ptr<Gate> &gate)
+    {
+        std::lock_guard lock(mutex);
+        job = gate;
+        cv.notify_one();
+    }
+
+    void Drain()
+    {
+        std::unique_lock lock(mutex);
+        if (!job) return;
+        {
+            std::lock_guard guard(job->mutex);
+            job->stopped = true;
+            job->cv.notify_one();
+        }
+        cv.wait(lock, [&]{ return !job; });
+    }
+
+    void *const window;
+
+private:
+    void Run()
+    {
+        RenderTarget output(static_cast<OHNativeWindow *>(window));
+        std::unique_lock lock(mutex);
+        for (;;) {
+            cv.wait(lock, [&]{ return closing || job; });
+            if (closing) return;
+            lock.unlock();
+            Render(output, job);
+            output.ClearSession();
+            lock.lock();
+            job.reset();
+            cv.notify_one();
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::shared_ptr<Gate> job;
+    bool closing = false;
+    std::thread thread;
+};
+// One per XComponent, controlled by its UI thread. The VT may outlive the
+// view, and SurfaceCreated may precede onLoad or repeat after SurfaceDestroyed.
+class Surface {
+public:
+    explicit Surface(Component *component) : component(component) {}
+    ~Surface() { Detach(); }
+
+    void Start(void *window);
+    void Change(void *window);
+    void Stop(void *window);
+    void Detach();
+    napi_value BindSession(napi_env, napi_callback_info);
+    napi_value UnbindSession(napi_env, napi_callback_info);
+    napi_value ScrollTo(napi_env, napi_callback_info);
+    napi_value SetViewportHeight(napi_env, napi_callback_info);
+    napi_value FollowLatest(napi_env, napi_callback_info);
+    napi_value FreezeSelection(napi_env, napi_callback_info);
+    napi_value SelectAt(napi_env, napi_callback_info);
+    napi_value SelectedText(napi_env, napi_callback_info);
+    napi_value EncodePaste(napi_env, napi_callback_info);
+    napi_value ObserveViewport(napi_env, napi_callback_info);
+
+private:
+    void StartRendering();
+    void StopRendering();
+    Component *const component;
+    void *window = nullptr;
+    SessionHandle *bound = nullptr;
+    int visibleHeight = 0;
+    ViewportEvents events;
+    std::shared_ptr<Gate> current;
+    std::unique_ptr<WindowWorker> worker;
+};
+
+void Surface::StopRendering()
+{
+    if (!current) return;
+    current->core.SetView(nullptr, nullptr);
+    worker->Drain();
     current.reset();
-    NotifyViewport(true);
+    events.epoch.reset();
 }
 
-void Change(OH_NativeXComponent *component, void *window)
+void Surface::Change(void *changed)
 {
-    if (!current) return;
+    if (!current || changed != window) return;
     uint64_t width = 0, height = 0;
     if (OH_NativeXComponent_GetXComponentSize(component, window, &width, &height) != 0 ||
         !width || !height || width > INT32_MAX || height > INT32_MAX) {
@@ -718,16 +828,135 @@ void Change(OH_NativeXComponent *component, void *window)
     current->cv.notify_one();
 }
 
-void Start(OH_NativeXComponent *component, void *window)
+void Surface::StartRendering()
 {
-    Stop(component, window);
-    current = std::make_shared<Gate>();
-    current->source = attached;
-    Change(component, window);
-    worker = std::thread(Render, static_cast<OHNativeWindow *>(window), current);
+    if (!bound || current || !window || !events.listener) return;
+    events.epoch = std::make_shared<char>();
+    current = std::make_shared<Gate>(*bound->core, events);
+    current->viewportHeight = visibleHeight;
+    current->core.SetView(current.get(), Invalidate);
+    Change(window);
+    if (!worker) worker = std::make_unique<WindowWorker>(window);
+    worker->Submit(current);
 }
 
-napi_value ScrollTo(napi_env env, napi_callback_info info)
+void Surface::Start(void *created)
+{
+    if (window != created) {
+        StopRendering();
+        worker.reset();
+        window = created;
+    }
+    if (current) Change(window);
+    else StartRendering();
+}
+
+void Surface::Stop(void *destroyed)
+{
+    if (window != destroyed) return;
+    StopRendering();
+    worker.reset();
+    window = nullptr;
+    if (bound) {
+        events.epoch = std::make_shared<char>();
+        events.Notify(true);
+    }
+}
+
+void Surface::Detach()
+{
+    StopRendering();
+    events.Reset();
+    if (bound) bound->view = nullptr;
+    bound = nullptr;
+    visibleHeight = 0;
+}
+
+constexpr napi_type_tag SessionTag{0x302649b30b2f45a7ULL, 0x936164b60b732669ULL};
+
+SessionHandle *GetSession(napi_env env, napi_value value)
+{
+    bool matches = false;
+    napi_value external;
+    void *ptr = nullptr;
+    if (napi_check_object_type_tag(env, value, &SessionTag, &matches) != napi_ok || !matches ||
+        napi_get_named_property(env, value, "terminalPort", &external) != napi_ok ||
+        napi_get_value_external(env, external, &ptr) != napi_ok) return nullptr;
+    return static_cast<SessionHandle *>(static_cast<TerminalPort *>(ptr));
+}
+
+void Close(SessionHandle *handle)
+{
+    if (handle->view) handle->view->Detach();
+    handle->core.reset();
+}
+
+napi_value DisposeSession(napi_env env, napi_callback_info info)
+{
+    napi_value self;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, &self, nullptr) != napi_ok) return nullptr;
+    if (auto handle = GetSession(env, self)) Close(handle);
+    else napi_throw_type_error(env, nullptr, "Invalid terminal session");
+    return nullptr;
+}
+
+napi_value CreateSession(napi_env env, napi_callback_info)
+{
+    auto handle = std::make_unique<SessionHandle>();
+    handle->version = 4;
+    handle->attach = [](TerminalPort *port, TerminalSource source) {
+        const auto &core = static_cast<SessionHandle *>(port)->core;
+        return core && core->Attach(source);
+    };
+    auto finalize = [](napi_env, void *ptr, void *) {
+        auto *session = static_cast<SessionHandle *>(static_cast<TerminalPort *>(ptr));
+        Close(session);
+        delete session;
+    };
+    napi_value wrapper, external;
+    if (!handle->core->vt.Init() || napi_create_object(env, &wrapper) != napi_ok ||
+        napi_type_tag_object(env, wrapper, &SessionTag) != napi_ok ||
+        napi_create_external(env, static_cast<TerminalPort *>(handle.get()), finalize, nullptr, &external) != napi_ok) {
+        napi_throw_error(env, nullptr, "Failed to create terminal session");
+        return nullptr;
+    }
+    handle.release();
+    napi_property_descriptor members[] = {
+        {"terminalPort", nullptr, nullptr, nullptr, nullptr, external, napi_default, nullptr},
+        {"dispose", nullptr, DisposeSession, nullptr, nullptr, nullptr, napi_default, nullptr}
+    };
+    if (napi_define_properties(env, wrapper, 2, members) != napi_ok) {
+        napi_throw_error(env, nullptr, "Failed to export terminal session");
+        return nullptr;
+    }
+    return wrapper;
+}
+
+napi_value Surface::BindSession(napi_env env, napi_callback_info info)
+{
+    size_t count = 1;
+    napi_value value;
+    if (napi_get_cb_info(env, info, &count, &value, nullptr, nullptr) != napi_ok || count != 1) {
+        napi_throw_type_error(env, nullptr, "Expected terminal session");
+        return nullptr;
+    }
+    auto *handle = GetSession(env, value);
+    if (!handle || !handle->core || bound || handle->view) {
+        napi_throw_error(env, nullptr, "Invalid, closed or already bound terminal");
+        return nullptr;
+    }
+    handle->view = this;
+    bound = handle;
+    return nullptr;
+}
+
+napi_value Surface::UnbindSession(napi_env, napi_callback_info)
+{
+    Detach();
+    return nullptr;
+}
+
+napi_value Surface::ScrollTo(napi_env env, napi_callback_info info)
 {
     size_t count = 1;
     napi_value arg;
@@ -747,7 +976,7 @@ napi_value ScrollTo(napi_env env, napi_callback_info info)
     return nullptr;
 }
 
-napi_value SetViewportHeight(napi_env env, napi_callback_info info)
+napi_value Surface::SetViewportHeight(napi_env env, napi_callback_info info)
 {
     size_t count = 1;
     napi_value arg;
@@ -757,6 +986,7 @@ napi_value SetViewportHeight(napi_env env, napi_callback_info info)
         napi_throw_type_error(env, nullptr, "Expected positive viewport height");
         return nullptr;
     }
+    visibleHeight = px;
     if (current) {
         std::lock_guard lock(current->mutex);
         current->viewportHeight = px;
@@ -766,7 +996,7 @@ napi_value SetViewportHeight(napi_env env, napi_callback_info info)
     return nullptr;
 }
 
-napi_value FollowLatest(napi_env, napi_callback_info)
+napi_value Surface::FollowLatest(napi_env, napi_callback_info)
 {
     if (current) {
         std::lock_guard lock(current->mutex);
@@ -777,7 +1007,7 @@ napi_value FollowLatest(napi_env, napi_callback_info)
     return nullptr;
 }
 
-napi_value FreezeSelection(napi_env env, napi_callback_info info)
+napi_value Surface::FreezeSelection(napi_env env, napi_callback_info info)
 {
     napi_value arg;
     size_t count = 1;
@@ -807,7 +1037,7 @@ napi_value FreezeSelection(napi_env env, napi_callback_info info)
     return nullptr;
 }
 
-napi_value SelectAt(napi_env env, napi_callback_info info)
+napi_value Surface::SelectAt(napi_env env, napi_callback_info info)
 {
     napi_value args[3];
     size_t count = 3;
@@ -851,7 +1081,7 @@ napi_value SelectAt(napi_env env, napi_callback_info info)
     return result;
 }
 
-napi_value SelectedText(napi_env env, napi_callback_info)
+napi_value Surface::SelectedText(napi_env env, napi_callback_info)
 {
     if (!current) return nullptr;
     std::string text;
@@ -864,7 +1094,7 @@ napi_value SelectedText(napi_env env, napi_callback_info)
     return napi_create_string_utf8(env, text.data(), text.size(), &value) == napi_ok ? value : nullptr;
 }
 
-napi_value EncodePaste(napi_env env, napi_callback_info info)
+napi_value Surface::EncodePaste(napi_env env, napi_callback_info info)
 {
     napi_value arg, result;
     size_t count = 1, length, copied;
@@ -885,7 +1115,7 @@ napi_value EncodePaste(napi_env env, napi_callback_info info)
 void DeliverViewport(napi_env env, napi_value callback, void *, void *data)
 {
     std::unique_ptr<ScrollMetrics> metrics(static_cast<ScrollMetrics *>(data));
-    if (!env || !callback) return;
+    if (!env || !callback || metrics->epoch.expired()) return;
     napi_value receiver, args[5];
     if (napi_get_undefined(env, &receiver) != napi_ok || napi_get_boolean(env, metrics->following, args) != napi_ok ||
         napi_create_double(env, metrics->extent, args + 1) != napi_ok ||
@@ -896,46 +1126,84 @@ void DeliverViewport(napi_env env, napi_value callback, void *, void *data)
         OH_LOG_ERROR(LOG_APP, "Viewport callback failed");
 }
 
-napi_value ObserveViewport(napi_env env, napi_callback_info info)
+napi_value Surface::ObserveViewport(napi_env env, napi_callback_info info)
 {
     size_t count = 1;
     napi_value callback, name;
     if (napi_get_cb_info(env, info, &count, &callback, nullptr, nullptr) != napi_ok) return nullptr;
-    std::lock_guard guard(callbackMutex);
-    if (viewportListener) {
-        napi_release_threadsafe_function(viewportListener, napi_tsfn_abort);
-        viewportListener = nullptr;
-    }
+    StopRendering();
+    events.Reset();
     if (count && (napi_create_string_utf8(env, "TermKitViewport", NAPI_AUTO_LENGTH, &name) != napi_ok ||
         napi_create_threadsafe_function(env, callback, nullptr, name, 0, 1, nullptr, nullptr, nullptr,
-            DeliverViewport, &viewportListener) != napi_ok)) {
+            DeliverViewport, &events.listener) != napi_ok)) {
         napi_throw_error(env, nullptr, "Viewport listener registration failed");
+        return nullptr;
     }
+    StartRendering();
     return nullptr;
+}
+
+constexpr napi_type_tag SurfaceTag{0x3b6af2c6d64749b0ULL, 0x9212c08866ab19c3ULL};
+
+template<napi_value (Surface::*Method)(napi_env, napi_callback_info)>
+napi_value ViewCall(napi_env env, napi_callback_info info)
+{
+    napi_value self;
+    void *ptr = nullptr;
+    bool valid = false;
+    if (napi_get_cb_info(env, info, nullptr, nullptr, &self, nullptr) != napi_ok ||
+        napi_check_object_type_tag(env, self, &SurfaceTag, &valid) != napi_ok || !valid ||
+        napi_unwrap(env, self, &ptr) != napi_ok || !ptr) {
+        napi_throw_type_error(env, nullptr, "Invalid terminal surface");
+        return nullptr;
+    }
+    auto &view = *static_cast<std::shared_ptr<Surface> *>(ptr);
+    return ((*view).*Method)(env, info);
+}
+
+template<void (Surface::*Method)(void *)>
+void WindowCall(Component *component, void *window)
+{
+    if (auto view = surfaces.Find(component)) ((*view).*Method)(window);
 }
 
 napi_value Init(napi_env env, napi_value exports)
 {
-    napi_value value, external;
-    static TerminalPort port{3, Attach};
-    attached = {};
+    napi_value value;
     void *native = nullptr;
-    static OH_NativeXComponent_Callback callbacks{Start, Change, Stop, nullptr};
+    if (napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &value) != napi_ok ||
+        napi_unwrap(env, value, &native) != napi_ok || !native) {
+        napi_throw_error(env, nullptr, "TermKit requires an XComponent");
+        return nullptr;
+    }
+    auto component = static_cast<Component *>(native);
+    auto view = std::make_unique<std::shared_ptr<Surface>>(std::make_shared<Surface>(component));
+    auto finalize = [](napi_env, void *ptr, void *hint) {
+        std::unique_ptr<std::shared_ptr<Surface>> owner(static_cast<std::shared_ptr<Surface> *>(ptr));
+        surfaces.Remove(static_cast<Component *>(hint), owner->get());
+    };
+    if (napi_type_tag_object(env, exports, &SurfaceTag) != napi_ok ||
+        napi_wrap(env, exports, view.get(), finalize, component, nullptr) != napi_ok) {
+        napi_throw_error(env, nullptr, "Failed to initialize terminal surface");
+        return nullptr;
+    }
+    surfaces.Add(component, *view.release());
+    static OH_NativeXComponent_Callback callbacks{WindowCall<&Surface::Start>, WindowCall<&Surface::Change>,
+        WindowCall<&Surface::Stop>, nullptr};
     napi_property_descriptor controls[] = {
-        {"setViewportHeight", nullptr, SetViewportHeight, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"scrollTo", nullptr, ScrollTo, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"followLatest", nullptr, FollowLatest, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"observeViewport", nullptr, ObserveViewport, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"freezeSelection", nullptr, FreezeSelection, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"selectAt", nullptr, SelectAt, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"selectedText", nullptr, SelectedText, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"encodePaste", nullptr, EncodePaste, nullptr, nullptr, nullptr, napi_default, nullptr}
+        {"createSession", nullptr, CreateSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"bindSession", nullptr, ViewCall<&Surface::BindSession>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"unbindSession", nullptr, ViewCall<&Surface::UnbindSession>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setViewportHeight", nullptr, ViewCall<&Surface::SetViewportHeight>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"scrollTo", nullptr, ViewCall<&Surface::ScrollTo>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"followLatest", nullptr, ViewCall<&Surface::FollowLatest>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"observeViewport", nullptr, ViewCall<&Surface::ObserveViewport>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"freezeSelection", nullptr, ViewCall<&Surface::FreezeSelection>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"selectAt", nullptr, ViewCall<&Surface::SelectAt>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"selectedText", nullptr, ViewCall<&Surface::SelectedText>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"encodePaste", nullptr, ViewCall<&Surface::EncodePaste>, nullptr, nullptr, nullptr, napi_default, nullptr}
     };
     if (napi_define_properties(env, exports, sizeof(controls) / sizeof(controls[0]), controls) != napi_ok ||
-        napi_create_external(env, &port, nullptr, nullptr, &external) != napi_ok ||
-        napi_set_named_property(env, exports, "terminalPort", external) != napi_ok ||
-        napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &value) != napi_ok ||
-        napi_unwrap(env, value, &native) != napi_ok || !native ||
         OH_NativeXComponent_RegisterCallback(static_cast<OH_NativeXComponent *>(native), &callbacks) != 0) {
         napi_throw_error(env, nullptr, "TermKit XComponent registration failed");
     }

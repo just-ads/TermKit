@@ -36,7 +36,7 @@ public:
     bool Init();
     // Initialize a fresh, unshared destination with an independent viewport and history.
     bool CloneForSelection(VtSession &dest);
-    bool SetReply(void (*reply)(const char *, size_t));
+    bool SetReply(void *context, void (*reply)(void *, const char *, size_t));
     bool Resize(uint16_t columns, uint16_t rows, uint32_t cellWidth, uint32_t cellHeight);
     void Feed(const char *data, size_t size);
     bool EncodePaste(std::string text, std::string &out);
@@ -57,7 +57,8 @@ private:
     uint64_t cachedRevision = 0;
     Frame cached;
     GhosttyTerminal terminal = nullptr;
-    void (*reply)(const char *, size_t) = nullptr;
+    void *replyContext = nullptr;
+    void (*reply)(void *, const char *, size_t) = nullptr;
     GhosttyRenderState state = nullptr;
     GhosttyRenderStateRowIterator rows = nullptr;
     GhosttyRenderStateRowCells cells = nullptr;
