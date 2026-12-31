@@ -5,6 +5,11 @@
 /material/
 /build-profile.json5
 /docs/*
+!/docs/screenshots/
+/docs/screenshots/*
+!/docs/screenshots/terminal.jpg
+!/docs/screenshots/push.jpg
+!/docs/screenshots/pull.jpg
 !/docs/api.md
 !/docs/termkit-api.md
 !/docs/sshkit-api.md

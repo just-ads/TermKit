@@ -1,6 +1,20 @@
-# TermKit 与 SSHKit
+<h1 align="center">
+  <img src="AppScope/resources/base/media/app_icon.svg" width="72" alt=""><br>
+  TermKit 与 SSHKit
+</h1>
 
-面向 HarmonyOS NEXT 的两个独立原生库。**TermKit** 把字节流解析成可交互的终端画面，**SSHKit** 在一条 SSH 连接上提供交互式终端通道和文件传输。两者分别打包为 HAR，互不依赖。
+<p align="center">
+  面向 HarmonyOS NEXT 的原生终端与 SSH 库<br>
+  在同一个 SSH 会话里执行命令、上传和下载文件，传输时也能继续操作终端。
+</p>
+
+<p align="center">
+  <a href="docs/screenshots/terminal.jpg"><img src="docs/screenshots/terminal.jpg" width="300" alt="真机界面：上方为多标签 SSH 终端，下方为 TermKit 本地命令行、上传下载结果和快捷栏"></a>
+</p>
+
+## 选择需要的库
+
+**TermKit** 把字节流解析成可交互的终端画面，**SSHKit** 在一条 SSH 连接上提供交互式终端通道和文件传输。两者分别打包为 HAR，互不依赖。
 
 | 需求 | 使用的库 | 接口文档 |
 | --- | --- | --- |
@@ -13,6 +27,12 @@
 ## 特色功能：在终端里上传和下载文件
 
 从快捷栏切换到 **TermKit 本地命令行**，就能在当前 SSH 会话中传文件。`push` 和 `pull` 在本机解析，不会发给远端 Shell，服务器也不需要安装这两个命令。传输期间可以切回 SSH 继续操作。
+
+| `push` 上传到服务器 | `pull` 下载到手机 |
+| :---: | :---: |
+| ![真机上传进度 34%，显示速度、剩余时间和取消按钮](docs/screenshots/push.jpg) | ![真机下载进度 21%，显示速度、剩余时间和取消按钮](docs/screenshots/pull.jpg) |
+
+**真机实测**：将 12 MiB 的 `termkit-demo.bin` 上传到远端 `/tmp/`，再下载回手机。两次传输都在同一个 SSH 会话中完成。
 
 **上传**：输入 `push` 并回车，选择本地文件。命令行会自动填入当前会话的临时文件引用，只需补上远端目录并回车，例如 `push tk://a8f31234/项目备份.zip /tmp/`。
 
