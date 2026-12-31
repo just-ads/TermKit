@@ -3,8 +3,8 @@ import { UIContext } from '@kit.ArkUI';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError, systemDateTime } from '@kit.BasicServicesKit';
-import { FileEntry, FileError, FileProgress, FileResult, SshConnection } from 'sshkit';
-import { LocalCommandResult, TransferReporter } from 'termkit';
+import { FileEntry, FileError, FileProgress, FileResult, SshConnection } from '@just-ads/sshkit';
+import { LocalCommandResult, TransferReporter } from '@just-ads/termkit';
 import { completePath } from './PathCompletion';
 
 // Parse flags only before the reference. The registered name and destination may contain spaces.

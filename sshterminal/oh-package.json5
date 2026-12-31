@@ -1,0 +1,16 @@
+{
+  "name": "@just-ads/ssh-terminal",
+  "version": "1.0.0",
+  "description": "HarmonyOS NEXT 单会话 SSH 终端组件，内置主机指纹确认、文件上传下载和远端路径补全。",
+  "author": "just-ads",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/just-ads/TermKit.git",
+  "homepage": "https://github.com/just-ads/TermKit/tree/main/sshterminal",
+  "keywords": ["HarmonyOS", "SSH", "terminal", "ArkUI"],
+  "main": "Index.ets",
+  "dependencies": {
+    "@just-ads/termkit": "1.0.0",
+    "@just-ads/sshkit": "1.0.0",
+    "libsession.so": "file:./src/main/cpp/types/libsession"
+  }
+}

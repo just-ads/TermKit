@@ -1,10 +1,10 @@
 import { common } from '@kit.AbilityKit';
 import { picker } from '@kit.CoreFileKit';
-import { LocalCommandResult, TerminalSession, TerminalSurfaceController, TerminalView, TransferReporter } from 'termkit';
-import { FileCommands } from '../FileCommands';
-import { SshConnection } from 'sshkit';
+import { LocalCommandResult, TerminalSession, TerminalSurfaceController, TerminalView, TransferReporter } from '@just-ads/termkit';
+import { FileCommands } from './FileCommands';
 import { attachSsh } from 'libsession.so';
-import { SshTab } from '../SshTab';
+import { SshConnection } from '@just-ads/sshkit';
+import { SshTab } from './SshTab';
 
 @Component
 export struct ConnectionPane {
@@ -13,6 +13,8 @@ export struct ConnectionPane {
   @ObjectLink session: SshConnection;
   @Prop keyboard: boolean;
   @Prop compact: boolean = false;
+  @Prop showShortcuts: boolean = true;
+  @Prop enableFileTransfer: boolean = true;
   @State private failedGeneration: number = -1;
   private showTerminalKeyboard?: () => void;
   private mounted: boolean = false;
@@ -45,7 +47,8 @@ export struct ConnectionPane {
   }
 
   private commandsFor(id: number): FileCommands | undefined {
-    if (!this.isCurrentTab() || id !== this.session.generation || this.session.phase !== 'ready') return undefined;
+    if (!this.enableFileTransfer || !this.isCurrentTab() || id !== this.session.generation ||
+      this.session.phase !== 'ready') return undefined;
     return this.tab.commands();
   }
 
@@ -56,16 +59,16 @@ export struct ConnectionPane {
         TerminalView({
           session: terminal,
           surface: this.surface,
-          showShortcuts: !this.compact,
+          showShortcuts: this.showShortcuts && !this.compact,
           keyboardVisible: this.keyboard,
           onFileCommand: async (command: string, reporter: TransferReporter): Promise<LocalCommandResult> => {
             const files = this.commandsFor(id);
-            if (!files) return { message: 'SSH 连接已断开。' };
+            if (!files) return { message: '文件传输未启用或 SSH 已断开。' };
             return files.execute(command, reporter);
           },
           onPathComplete: async (command: string, current: () => boolean): Promise<LocalCommandResult> => {
             const files = this.commandsFor(id);
-            if (!files) return { message: 'SSH 连接已断开。' };
+            if (!files) return { message: '文件传输未启用或 SSH 已断开。' };
             return files.complete(command, current);
           },
           onReady: (context: Object, showKeyboard: () => void) => {

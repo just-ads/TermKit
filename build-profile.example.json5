@@ -21,6 +21,7 @@
       "targets": [{ "name": "default", "applyToProducts": ["default"] }]
     },
     { "name": "termkit", "srcPath": "./termkit" },
-    { "name": "sshkit", "srcPath": "./sshkit" }
+    { "name": "sshkit", "srcPath": "./sshkit" },
+    { "name": "sshterminal", "srcPath": "./sshterminal" }
   ]
 }

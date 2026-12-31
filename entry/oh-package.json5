@@ -2,8 +2,6 @@
   "name": "entry",
   "version": "1.0.0",
   "dependencies": {
-    "termkit": "file:../termkit",
-    "sshkit": "file:../sshkit",
-    "libsession.so": "file:./src/main/cpp/types/libsession"
+    "@just-ads/ssh-terminal": "file:../sshterminal"
   }
 }

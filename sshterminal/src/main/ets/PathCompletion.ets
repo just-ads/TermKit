@@ -1,5 +1,5 @@
-import { FileEntry } from 'sshkit';
-import { LocalCommandResult } from 'termkit';
+import { FileEntry } from '@just-ads/sshkit';
+import { LocalCommandResult } from '@just-ads/termkit';
 
 const MAX_COMMAND = 4096;
 const MAX_SHOWN = 20;

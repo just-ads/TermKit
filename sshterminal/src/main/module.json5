@@ -1,0 +1,7 @@
+{
+  "module": {
+    "name": "sshterminal",
+    "type": "har",
+    "deviceTypes": ["phone", "tablet"]
+  }
+}

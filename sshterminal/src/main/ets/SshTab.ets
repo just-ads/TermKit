@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { SshConnection } from 'sshkit';
-import { TerminalSession, TerminalViewController } from 'termkit';
+import { SshConnection } from '@just-ads/sshkit';
+import { TerminalSession, TerminalViewController } from '@just-ads/termkit';
 import { FileCommands } from './FileCommands';
 
 export interface TabLayout {
@@ -22,6 +22,7 @@ export function readLayout(value: string): TabLayout {
 // Only opaque IDs and selection are stored in Preferences. SSHKit owns each login.
 export class SshTab {
   readonly id: string;
+  title?: string;
   readonly session: SshConnection;
   selected: boolean = false;
   // A login form occupies a slot but creates no native VT until first mount.
@@ -33,7 +34,7 @@ export class SshTab {
   private ui: UIContext;
 
   constructor(ui: UIContext, controller: TerminalViewController,
-    id: string = util.generateRandomUUID().replace(/-/g, '').toLowerCase()) {
+    id: string = util.generateRandomUUID().replace(/-/g, '').toLowerCase(), persist: boolean = true) {
     this.id = id;
     this.ui = ui;
     this.controller = controller;
@@ -41,7 +42,7 @@ export class SshTab {
       () => ui.getHostContext() as common.UIAbilityContext,
       () => this.releaseTerminal(),
       (message: string) => ui.getPromptAction().showToast({ message: message }),
-      600, id);
+      600, persist ? id : undefined);
     this.session.setSelected(false);
     controller.addSession(this.terminalSession);
   }
